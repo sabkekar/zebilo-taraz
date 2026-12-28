@@ -86,7 +86,7 @@ export async function registerTokenWithZebiloPlugin({
   };
 
   try {
-    if (isNativeAndroidApp()) {
+    if (Boolean(getCapacitor()?.isNativePlatform?.())) {
       // CapacitorHttp handles native HTTP with zero CORS issues
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (appSecret?.trim()) {

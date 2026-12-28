@@ -47,6 +47,13 @@ import {
   initializeNativePushListeners,
   registerTokenWithZebiloPlugin,
 } from './lib/pushNotifications';
+import {
+  fetchServerEnvStatus,
+  wooSyncStore,
+  wooTestConnection,
+  wooUpdateOrder,
+  wooUpdateProduct,
+} from './lib/wooClient';
 
 const STORAGE_THEME_KEY = 'taraz_theme';
 const STORAGE_CURRENCY_KEY = 'taraz_currency';
@@ -202,36 +209,40 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection.mode, connection.siteUrl, connection.pushSecret]);
 
-  // Sync automatically if saved live credentials exist
+  // Sync automatically if saved live credentials exist or web server env Secrets are configured
   useEffect(() => {
     if (connection.mode === 'live' && connection.siteUrl && connection.consumerKey && connection.consumerSecret) {
       void syncLiveStore(connection, true);
+      return;
     }
+    void fetchServerEnvStatus().then((status) => {
+      if (status.configured) {
+        const envConn: StoreConnection = {
+          mode: 'live',
+          siteUrl: status.siteUrl || 'https://zebilo.ir',
+          consumerKey: '',
+          consumerSecret: '',
+          storeName: status.storeName || 'فروشگاه زبیلو',
+          pushSecret: '',
+          rememberOnDevice: false,
+          useServerEnv: true,
+          lastSyncedAt: null,
+        };
+        void syncLiveStore(envConn, true);
+      }
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const syncLiveStore = async (conn: StoreConnection, silent = false) => {
     setSyncing(true);
     try {
-      const response = await fetch('/api/woo/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          siteUrl: conn.siteUrl,
-          consumerKey: conn.consumerKey,
-          consumerSecret: conn.consumerSecret,
-        }),
+      const data = await wooSyncStore({
+        siteUrl: conn.siteUrl,
+        consumerKey: conn.consumerKey,
+        consumerSecret: conn.consumerSecret,
+        useServerEnv: conn.useServerEnv,
       });
-      const data = (await response.json()) as {
-        ok?: boolean;
-        error?: string;
-        orders?: Order[];
-        products?: Product[];
-        syncedAt?: string;
-      };
-      if (!response.ok || !data.ok) {
-        throw new Error(data.error || 'خطا در دریافت اطلاعات از ووکامرس.');
-      }
       setOrders(Array.isArray(data.orders) ? data.orders : []);
       setProducts(Array.isArray(data.products) ? data.products : []);
       const updatedConn: StoreConnection = {
@@ -240,7 +251,7 @@ export default function App() {
         lastSyncedAt: data.syncedAt ?? new Date().toISOString(),
       };
       setConnection(updatedConn);
-      if (updatedConn.rememberOnDevice) {
+      if (updatedConn.rememberOnDevice && !updatedConn.useServerEnv) {
         try {
           localStorage.setItem(STORAGE_CONN_KEY, JSON.stringify(updatedConn));
         } catch {
@@ -273,15 +284,7 @@ export default function App() {
   }) => {
     setSyncing(true);
     try {
-      const response = await fetch('/api/woo/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cfg),
-      });
-      const data = (await response.json()) as { ok?: boolean; message?: string; error?: string };
-      if (!response.ok || !data.ok) {
-        throw new Error(data.error || 'اتصال برقرار نشد.');
-      }
+      const data = await wooTestConnection(cfg);
       notify(data.message || 'اتصال به فروشگاه موفقیت‌آمیز بود.', 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'خطا در تست اتصال.', 'error');
@@ -336,21 +339,15 @@ export default function App() {
     setSavingOrder(true);
     try {
       if (connection.mode === 'live') {
-        const res = await fetch('/api/woo/orders/update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        await wooUpdateOrder(
+          {
             siteUrl: connection.siteUrl,
             consumerKey: connection.consumerKey,
             consumerSecret: connection.consumerSecret,
-            orderId,
-            status,
-          }),
-        });
-        const data = (await res.json()) as { ok?: boolean; error?: string };
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'تغییر وضعیت در فروشگاه انجام نشد.');
-        }
+            useServerEnv: connection.useServerEnv,
+          },
+          { orderId, status },
+        );
       }
       setOrders((prev) =>
         prev.map((order) => (order.id === orderId ? { ...order, status } : order)),
@@ -367,22 +364,15 @@ export default function App() {
     setSavingOrder(true);
     try {
       if (connection.mode === 'live') {
-        const res = await fetch('/api/woo/orders/update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        await wooUpdateOrder(
+          {
             siteUrl: connection.siteUrl,
             consumerKey: connection.consumerKey,
             consumerSecret: connection.consumerSecret,
-            orderId,
-            note,
-            customerNote,
-          }),
-        });
-        const data = (await res.json()) as { ok?: boolean; error?: string };
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'ثبت یادداشت انجام نشد.');
-        }
+            useServerEnv: connection.useServerEnv,
+          },
+          { orderId, note, customerNote },
+        );
       }
       setOrders((prev) =>
         prev.map((order) =>
@@ -414,22 +404,19 @@ export default function App() {
     setSavingProductId(productId);
     try {
       if (connection.mode === 'live') {
-        const res = await fetch('/api/woo/products/update', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        await wooUpdateProduct(
+          {
             siteUrl: connection.siteUrl,
             consumerKey: connection.consumerKey,
             consumerSecret: connection.consumerSecret,
+            useServerEnv: connection.useServerEnv,
+          },
+          {
             productId,
             stockQuantity: newStock,
             price: currency === 'rial' ? newPrice * 10 : newPrice,
-          }),
-        });
-        const data = (await res.json()) as { ok?: boolean; error?: string };
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || 'به‌روزرسانی محصول انجام نشد.');
-        }
+          },
+        );
       }
       setProducts((prev) =>
         prev.map((p) =>
@@ -569,39 +556,41 @@ export default function App() {
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar (56px mobile = 6.6% of 844px) */}
-        <header className="sticky top-0 z-30 h-14 lg:h-16 px-4 sm:px-6 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="lg:hidden h-8 w-8 rounded-lg bg-teal-700 text-white flex items-center justify-center shrink-0">
-              <BarChart3 className="h-4 w-4" aria-hidden="true" />
+        {/* Top Bar (respects safe-area-inset-top on Android edge-to-edge & iOS notch) */}
+        <header className="sticky top-0 z-30 pt-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+          <div className="h-14 lg:h-16 px-4 sm:px-6 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="lg:hidden h-8 w-8 rounded-lg bg-teal-700 text-white flex items-center justify-center shrink-0">
+                <BarChart3 className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <h1 className="text-base font-bold text-slate-900 dark:text-slate-100 truncate whitespace-nowrap">
+                {NAV_ITEMS.find((item) => item.key === activeTab)?.label ?? 'تراز'}
+              </h1>
+              <span className="hidden sm:inline text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">
+                · {connection.mode === 'live' ? connection.storeName : 'داده‌های نمونه'}
+              </span>
             </div>
-            <h1 className="text-base font-bold text-slate-900 dark:text-slate-100 truncate whitespace-nowrap">
-              {NAV_ITEMS.find((item) => item.key === activeTab)?.label ?? 'تراز'}
-            </h1>
-            <span className="hidden sm:inline text-xs text-slate-400 dark:text-slate-500 whitespace-nowrap">
-              · {connection.mode === 'live' ? connection.storeName : 'داده‌های نمونه'}
-            </span>
-          </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setDarkMode((prev) => !prev)}
-              aria-label={darkMode ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
-              className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-            >
-              {darkMode ? <Sun className="h-4.5 w-4.5" /> : <Moon className="h-4.5 w-4.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={handleHeaderRefresh}
-              disabled={syncing}
-              aria-label="به‌روزرسانی اطلاعات"
-              className="min-h-[40px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer"
-            >
-              <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-              <span className="hidden sm:inline">به‌روزرسانی</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setDarkMode((prev) => !prev)}
+                aria-label={darkMode ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
+                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                {darkMode ? <Sun className="h-4.5 w-4.5" /> : <Moon className="h-4.5 w-4.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={handleHeaderRefresh}
+                disabled={syncing}
+                aria-label="به‌روزرسانی اطلاعات"
+                className="min-h-[40px] px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span className="hidden sm:inline">به‌روزرسانی</span>
+              </button>
+            </div>
           </div>
         </header>
 
@@ -687,9 +676,9 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Fixed Bottom Tab Bar (64px = 7.6% of 844px; total sticky 120px = 14.2% < 15%) */}
+      {/* Mobile Fixed Bottom Tab Bar (respects safe-area-inset-bottom) */}
       <nav
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 h-16 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 min-h-16 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center"
         aria-label="ناوبری موبایل"
       >
         {NAV_ITEMS.map(({ key, label, icon: Icon }) => {

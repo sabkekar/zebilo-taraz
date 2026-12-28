@@ -158,3 +158,17 @@ if (fs.existsSync(appBuildGradlePath)) {
   fs.writeFileSync(appBuildGradlePath, appGradle, 'utf8');
   console.log('Updated android/app/build.gradle (signing + Firebase plugin).');
 }
+
+// 7. Ensure Android status bar and navigation bar do not overlap WebView content (Android 15+ edge-to-edge)
+const activityMainPath = path.join(resDir, 'layout', 'activity_main.xml');
+if (fs.existsSync(activityMainPath)) {
+  let layout = fs.readFileSync(activityMainPath, 'utf8');
+  if (!layout.includes('android:fitsSystemWindows=')) {
+    layout = layout.replace(
+      /(<[a-zA-Z0-9_.]+Layout\b[^>]*)(>)/,
+      '$1\n    android:fitsSystemWindows="true"$2',
+    );
+    fs.writeFileSync(activityMainPath, layout, 'utf8');
+    console.log('Updated activity_main.xml with fitsSystemWindows="true" to prevent status bar overlap.');
+  }
+}

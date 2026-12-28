@@ -62,7 +62,10 @@ export function SettingsView({
   const [consumerSecret, setConsumerSecret] = useState(connection.consumerSecret);
   const [storeName, setStoreName] = useState(connection.storeName);
   const [pushSecret, setPushSecret] = useState(connection.pushSecret);
-  const [rememberOnDevice, setRememberOnDevice] = useState(connection.rememberOnDevice);
+  const [rememberOnDevice, setRememberOnDevice] = useState(
+    connection.rememberOnDevice ||
+      Boolean((typeof window !== 'undefined' ? (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.() : false)),
+  );
   const [formError, setFormError] = useState('');
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showPhpSnippet, setShowPhpSnippet] = useState(false);
@@ -187,9 +190,11 @@ export function SettingsView({
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            {connection.lastSyncedAt
-              ? `آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}`
-              : 'برای دریافت سفارش‌های واقعی سایت، اطلاعات REST API ووکامرس را وارد کنید.'}
+            {connection.useServerEnv
+              ? 'اتصال وب به‌صورت خودکار از طریق متغیرهای امن سرور (Secrets) برقرار شده است.'
+              : connection.lastSyncedAt
+                ? `آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}`
+                : 'برای دریافت سفارش‌های واقعی سایت، اطلاعات REST API ووکامرس را وارد کنید.'}
           </p>
         </div>
 

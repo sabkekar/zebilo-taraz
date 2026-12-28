@@ -71,6 +71,7 @@ export interface StoreConnection {
   storeName: string;
   pushSecret: string;
   rememberOnDevice: boolean;
+  useServerEnv?: boolean;
   lastSyncedAt: string | null;
 }
 

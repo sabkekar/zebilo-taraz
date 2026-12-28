@@ -129,11 +129,38 @@ async function validateAndNormalizeStoreUrl(rawUrl: unknown): Promise<URL> {
   return parsed;
 }
 
+function getServerEnvCredentials(): (WooCredentials & { storeName: string; pushSecret: string }) | null {
+  const siteUrl = (process.env.WC_SITE_URL ?? '').trim();
+  const consumerKey = (process.env.WC_CONSUMER_KEY ?? '').trim();
+  const consumerSecret = (process.env.WC_CONSUMER_SECRET ?? '').trim();
+  if (!siteUrl || !consumerKey.startsWith('ck_') || !consumerSecret.startsWith('cs_')) {
+    return null;
+  }
+  return {
+    siteUrl,
+    consumerKey,
+    consumerSecret,
+    storeName: (process.env.WC_STORE_NAME ?? '').trim() || 'فروشگاه زبیلو',
+    pushSecret: (process.env.WC_PUSH_SECRET ?? '').trim(),
+  };
+}
+
 function parseCredentials(body: unknown): WooCredentials {
   if (!body || typeof body !== 'object') {
     throw new Error('اطلاعات ارسالی نامعتبر است.');
   }
   const obj = body as Record<string, unknown>;
+  if (obj.useServerEnv === true) {
+    const envCreds = getServerEnvCredentials();
+    if (!envCreds) {
+      throw new Error('متغیرهای اتصال ووکامرس در بخش Secrets سرور تنظیم نشده‌اند.');
+    }
+    return {
+      siteUrl: envCreds.siteUrl,
+      consumerKey: envCreds.consumerKey,
+      consumerSecret: envCreds.consumerSecret,
+    };
+  }
   const siteUrl = typeof obj.siteUrl === 'string' ? obj.siteUrl.trim() : '';
   const consumerKey = typeof obj.consumerKey === 'string' ? obj.consumerKey.trim() : '';
   const consumerSecret = typeof obj.consumerSecret === 'string' ? obj.consumerSecret.trim() : '';
@@ -289,6 +316,20 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
+  app.get('/api/woo/env-status', (_req, res) => {
+    const envCreds = getServerEnvCredentials();
+    if (!envCreds) {
+      res.json({ configured: false });
+      return;
+    }
+    // Never return consumerKey, consumerSecret, or pushSecret to the client.
+    res.json({
+      configured: true,
+      siteUrl: envCreds.siteUrl,
+      storeName: envCreds.storeName,
+    });
+  });
+
   app.post('/api/woo/test', async (req, res) => {
     try {
       const credentials = parseCredentials(req.body);
@@ -414,10 +455,12 @@ async function startServer() {
   app.post('/api/woo/push/register', async (req, res) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const baseUrl = await validateAndNormalizeStoreUrl(body.siteUrl);
+      const envCreds = getServerEnvCredentials();
+      const siteUrlInput = safeString(body.siteUrl).trim() || envCreds?.siteUrl || '';
+      const baseUrl = await validateAndNormalizeStoreUrl(siteUrlInput);
       const fcmToken = safeString(body.fcm_token).trim();
       const deviceId = safeString(body.device_id).trim();
-      const appSecret = safeString(body.appSecret).trim();
+      const appSecret = safeString(body.appSecret).trim() || envCreds?.pushSecret || '';
 
       if (!fcmToken || fcmToken.length < 10) {
         res.status(400).json({ ok: false, error: 'توکن دستگاه (fcm_token) نامعتبر است.' });
