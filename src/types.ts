@@ -13,7 +13,30 @@ export type DateRangeKey = 'today' | '7d' | '30d' | '90d';
 
 export type CurrencyUnit = 'toman' | 'rial';
 
+export type StoreCurrencyCode = 'IRT' | 'IRR';
+
 export type StoreMode = 'demo' | 'live';
+
+export type AuthMode = 'none' | 'wp-plugin' | 'wp-session' | 'api-key-session';
+
+export interface PaginationMeta {
+  page: number;
+  perPage: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+export interface StorePagination {
+  orders: PaginationMeta;
+  products: PaginationMeta;
+}
+
+export interface WpUserInfo {
+  id: number;
+  displayName: string;
+  username: string;
+}
 
 export interface OrderItem {
   productId: number;
@@ -21,6 +44,7 @@ export interface OrderItem {
   category: string;
   quantity: number;
   price: number;
+  subtotal?: number;
   total: number;
 }
 
@@ -49,6 +73,7 @@ export interface Order {
   customerId: number;
   items: OrderItem[];
   notes: OrderNote[];
+  notesLoaded?: boolean;
 }
 
 export interface Product {
@@ -57,7 +82,9 @@ export interface Product {
   sku: string;
   category: string;
   price: number;
-  stockQuantity: number;
+  manageStock?: boolean;
+  stockStatus?: 'instock' | 'outofstock' | 'onbackorder';
+  stockQuantity: number | null;
   lowStockThreshold: number;
   totalSales: number;
   imageUrl?: string;
@@ -65,13 +92,16 @@ export interface Product {
 
 export interface StoreConnection {
   mode: StoreMode;
+  authMode?: AuthMode;
   siteUrl: string;
   consumerKey: string;
   consumerSecret: string;
   storeName: string;
+  storeCurrencyCode: StoreCurrencyCode;
   pushSecret: string;
   rememberOnDevice: boolean;
   useServerEnv?: boolean;
+  wpUser?: WpUserInfo | null;
   lastSyncedAt: string | null;
 }
 

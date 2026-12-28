@@ -23,6 +23,7 @@ import type {
   DateRangeKey,
   KpiSummary,
   Order,
+  StoreCurrencyCode,
   TopProductStat,
 } from '../types';
 import {
@@ -40,6 +41,7 @@ interface OverviewViewProps {
   range: DateRangeKey;
   onRangeChange: (range: DateRangeKey) => void;
   currency: CurrencyUnit;
+  baseCurrency?: StoreCurrencyCode;
   darkMode: boolean;
   kpi: KpiSummary;
   todayKpi: KpiSummary;
@@ -92,6 +94,7 @@ export function OverviewView({
   range,
   onRangeChange,
   currency,
+  baseCurrency = 'IRT',
   darkMode,
   kpi,
   todayKpi,
@@ -120,7 +123,7 @@ export function OverviewView({
             گزارش عملکرد {getRangeLabel(range)}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            فروش امروز: {formatCurrency(todayKpi.netRevenue, currency)} · {formatNumber(todayKpi.orderCount)} سفارش ثبت‌شده
+            فروش امروز: {formatCurrency(todayKpi.netRevenue, currency, baseCurrency)} · {formatNumber(todayKpi.orderCount)} سفارش ثبت‌شده
           </p>
         </div>
 
@@ -154,7 +157,7 @@ export function OverviewView({
         <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-2">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">فروش خالص</p>
           <p className="text-lg sm:text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums leading-tight">
-            {formatCompactCurrency(kpi.netRevenue, currency)}{' '}
+            {formatCompactCurrency(kpi.netRevenue, currency, baseCurrency)}{' '}
             <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
               {currency === 'rial' ? 'ریال' : 'تومان'}
             </span>
@@ -178,7 +181,7 @@ export function OverviewView({
         <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-2">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">میانگین سبد خرید</p>
           <p className="text-lg sm:text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums leading-tight">
-            {formatCompactCurrency(kpi.avgOrderValue, currency)}{' '}
+            {formatCompactCurrency(kpi.avgOrderValue, currency, baseCurrency)}{' '}
             <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
               {currency === 'rial' ? 'ریال' : 'تومان'}
             </span>
@@ -208,7 +211,7 @@ export function OverviewView({
                 روند فروش روزانه
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                مجموع فروش ناخالص: {formatCurrency(kpi.grossRevenue, currency)}
+                مجموع فروش ناخالص: {formatCurrency(kpi.grossRevenue, currency, baseCurrency)}
               </p>
             </div>
             <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800">
@@ -260,7 +263,7 @@ export function OverviewView({
                     tickLine={false}
                     axisLine={false}
                     width={62}
-                    tickFormatter={(v) => `\u200F${formatCompactCurrency(Number(v), currency)}`}
+                    tickFormatter={(v) => `\u200F${formatCompactCurrency(Number(v), currency, baseCurrency)}`}
                   />
                   <Tooltip
                     content={({ active, payload }) => {
@@ -273,7 +276,7 @@ export function OverviewView({
                         >
                           <p className="font-semibold text-slate-200">{point.label}</p>
                           <p className="tabular-nums">
-                            فروش خالص: {formatCurrency(point.revenue, currency)}
+                            فروش خالص: {formatCurrency(point.revenue, currency, baseCurrency)}
                           </p>
                           <p className="text-slate-300 tabular-nums">
                             تعداد سفارش: {formatNumber(point.orders)}
@@ -322,7 +325,7 @@ export function OverviewView({
                           <p className="font-semibold text-slate-200">{point.label}</p>
                           <p className="tabular-nums">سفارش: {formatNumber(point.orders)} عدد</p>
                           <p className="text-slate-300 tabular-nums">
-                            درآمد: {formatCurrency(point.revenue, currency)}
+                            درآمد: {formatCurrency(point.revenue, currency, baseCurrency)}
                           </p>
                         </div>
                       );
@@ -448,7 +451,7 @@ export function OverviewView({
                 </div>
                 <div className="shrink-0 text-left">
                   <p className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                    {formatCurrency(order.total, currency)}
+                    {formatCurrency(order.total, currency, baseCurrency)}
                   </p>
                   <p className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums mt-0.5">
                     {formatNumber(order.items.reduce((s, i) => s + i.quantity, 0))} قلم
@@ -487,7 +490,7 @@ export function OverviewView({
                   </p>
                 </div>
                 <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap shrink-0">
-                  {formatCompactCurrency(product.revenue, currency)}{' '}
+                  {formatCompactCurrency(product.revenue, currency, baseCurrency)}{' '}
                   <span className="text-[11px] font-normal text-slate-400">
                     {currency === 'rial' ? 'ریال' : 'تومان'}
                   </span>

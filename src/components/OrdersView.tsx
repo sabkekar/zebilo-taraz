@@ -1,5 +1,5 @@
 import { Download, Search, RotateCcw, ChevronLeft } from 'lucide-react';
-import type { CurrencyUnit, Order, OrderStatus } from '../types';
+import type { CurrencyUnit, Order, OrderStatus, PaginationMeta, StoreCurrencyCode } from '../types';
 import {
   STATUS_LABELS,
   countOrdersByStatus,
@@ -15,6 +15,10 @@ import { StatusText } from './StatusText';
 interface OrdersViewProps {
   orders: Order[];
   currency: CurrencyUnit;
+  baseCurrency?: StoreCurrencyCode;
+  pagination?: PaginationMeta | null;
+  loadingMore?: boolean;
+  onLoadMore?: () => Promise<void>;
   statusFilter: OrderStatus | 'all';
   onStatusFilterChange: (status: OrderStatus | 'all') => void;
   searchQuery: string;
@@ -48,6 +52,10 @@ function triggerCsvDownload(filename: string, csvContent: string) {
 export function OrdersView({
   orders,
   currency,
+  baseCurrency = 'IRT',
+  pagination,
+  loadingMore = false,
+  onLoadMore,
   statusFilter,
   onStatusFilterChange,
   searchQuery,
@@ -63,7 +71,7 @@ export function OrdersView({
       onNotify('سفارشی برای خروجی گرفتن وجود ندارد.', 'error');
       return;
     }
-    const csv = generateOrdersCsv(filtered, currency);
+    const csv = generateOrdersCsv(filtered, currency, baseCurrency);
     triggerCsvDownload(`taraz-orders-${new Date().toISOString().slice(0, 10)}.csv`, csv);
     onNotify(`خروجی CSV برای ${formatNumber(filtered.length)} سفارش آماده شد.`, 'success');
   };
@@ -74,7 +82,10 @@ export function OrdersView({
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">مدیریت سفارش‌ها</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-            {formatNumber(filtered.length)} سفارش نمایش داده شده از مجموع {formatNumber(orders.length)}
+            {formatNumber(filtered.length)} سفارش نمایش داده شده از {formatNumber(orders.length)} بارگذاری‌شده
+            {pagination && pagination.total > orders.length
+              ? ` (مجموع فروشگاه: ${formatNumber(pagination.total)})`
+              : ''}
           </p>
         </div>
         <button
@@ -188,7 +199,7 @@ export function OrdersView({
                       {order.paymentMethodTitle}
                     </span>
                     <span className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                      {formatCurrency(order.total, currency)}
+                      {formatCurrency(order.total, currency, baseCurrency)}
                     </span>
                   </div>
                 </div>
@@ -247,7 +258,7 @@ export function OrdersView({
                         <StatusText status={order.status} />
                       </td>
                       <td className="py-3 px-4 text-left font-bold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                        {formatCurrency(order.total, currency)}
+                        {formatCurrency(order.total, currency, baseCurrency)}
                       </td>
                     </tr>
                   ))}
@@ -255,6 +266,21 @@ export function OrdersView({
               </table>
             </div>
           </div>
+
+          {pagination?.hasMore && onLoadMore && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void onLoadMore()}
+                className="min-h-[44px] px-5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer disabled:opacity-60"
+              >
+                {loadingMore
+                  ? 'در حال دریافت سفارش‌های بیشتر...'
+                  : `بارگذاری صفحه بعد (${formatNumber(orders.length)} از ${formatNumber(pagination.total)})`}
+              </button>
+            </div>
+          )}
         </>
       )}
     </div>

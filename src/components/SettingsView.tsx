@@ -13,6 +13,8 @@ import {
   ChevronUp,
   BatteryCharging,
   Volume2,
+  LogOut,
+  KeyRound,
 } from 'lucide-react';
 import type { CurrencyUnit, StoreConnection } from '../types';
 import { formatJalaliFull, validateStoreUrlClient } from '../utils/analytics';
@@ -40,6 +42,8 @@ import { isWpPluginMode } from '../lib/wooClient';
 
 interface SettingsViewProps {
   connection: StoreConnection;
+  envConfigured?: boolean;
+  envSiteUrl?: string;
   currency: CurrencyUnit;
   darkMode: boolean;
   syncing: boolean;
@@ -47,6 +51,8 @@ interface SettingsViewProps {
   onBgSettingsChange: (next: BackgroundMonitorSettings) => void;
   onCurrencyChange: (unit: CurrencyUnit) => void;
   onToggleDarkMode: () => void;
+  onWpLogin: (config: { siteUrl: string; username: string; applicationPassword: string }) => Promise<void>;
+  onWpLogout: () => Promise<void>;
   onTestConnection: (config: { siteUrl: string; consumerKey: string; consumerSecret: string }) => Promise<void>;
   onConnectAndSync: (config: {
     siteUrl: string;
@@ -62,6 +68,8 @@ interface SettingsViewProps {
 
 export function SettingsView({
   connection,
+  envConfigured = false,
+  envSiteUrl,
   currency,
   darkMode,
   syncing,
@@ -69,34 +77,33 @@ export function SettingsView({
   onBgSettingsChange,
   onCurrencyChange,
   onToggleDarkMode,
+  onWpLogin,
+  onWpLogout,
   onTestConnection,
   onConnectAndSync,
   onSwitchToDemo,
   onNotify,
 }: SettingsViewProps) {
-  const [siteUrl, setSiteUrl] = useState(connection.siteUrl || 'https://zebilo.ir');
+  const [siteUrl, setSiteUrl] = useState(connection.siteUrl || envSiteUrl || 'https://zebilo.ir');
+  const [wpUsername, setWpUsername] = useState('');
+  const [wpAppPassword, setWpAppPassword] = useState('');
+  const [wpLoginError, setWpLoginError] = useState('');
   const [consumerKey, setConsumerKey] = useState(connection.consumerKey);
   const [consumerSecret, setConsumerSecret] = useState(connection.consumerSecret);
   const [storeName, setStoreName] = useState(connection.storeName);
   const [pushSecret, setPushSecret] = useState(connection.pushSecret);
-  const [rememberOnDevice, setRememberOnDevice] = useState(
-    connection.rememberOnDevice ||
-      Boolean((typeof window !== 'undefined' ? (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.() : false)),
-  );
   const [formError, setFormError] = useState('');
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showPhpSnippet, setShowPhpSnippet] = useState(false);
-  const [showConnectionForm, setShowConnectionForm] = useState(
-    connection.mode !== 'live',
-  );
+  const [showLegacyApiForm, setShowLegacyApiForm] = useState(false);
   const [registeringPush, setRegisteringPush] = useState(false);
   const [batteryExempt, setBatteryExempt] = useState<boolean | null>(() =>
     isIgnoringBatteryOptimizations(),
   );
 
   const isWpPlugin = isWpPluginMode();
+  const isSignedInWithWp = connection.mode === 'live' && (connection.authMode === 'wp-session' || connection.authMode === 'wp-plugin');
   const isServerManaged = Boolean(connection.useServerEnv) || isWpPlugin;
-  const shouldRenderForm = !isServerManaged && (connection.mode !== 'live' || showConnectionForm);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isNative = isNativeAndroidApp();
@@ -133,6 +140,30 @@ export function SettingsView({
     });
   };
 
+  const handleWpLoginSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const urlError = validateStoreUrlClient(siteUrl);
+    if (urlError) {
+      setWpLoginError(urlError);
+      return;
+    }
+    if (!siteUrl.trim().toLowerCase().startsWith('https://')) {
+      setWpLoginError('برای ورود امن با حساب وردپرس، آدرس سایت باید با https:// شروع شود.');
+      return;
+    }
+    if (!wpUsername.trim() || !wpAppPassword.trim()) {
+      setWpLoginError('نام کاربری وردپرس و رمز برنامه (Application Password) الزامی هستند.');
+      return;
+    }
+    setWpLoginError('');
+    await onWpLogin({
+      siteUrl: siteUrl.trim(),
+      username: wpUsername.trim(),
+      applicationPassword: wpAppPassword.trim(),
+    });
+    setWpAppPassword('');
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const err = validateForm();
@@ -147,7 +178,7 @@ export function SettingsView({
       consumerSecret: consumerSecret.trim(),
       storeName: storeName.trim() || 'فروشگاه من',
       pushSecret: pushSecret.trim(),
-      rememberOnDevice,
+      rememberOnDevice: false,
     });
   };
 
@@ -223,26 +254,29 @@ export function SettingsView({
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {isWpPlugin
-              ? `متصل مستقیم به هسته ووکامرس در پیشخوان وردپرس (${connection.siteUrl})${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
-              : isServerManaged
-                ? `اتصال خودکار از طریق Secrets سرور برقرار است (${connection.siteUrl})${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
-                : connection.lastSyncedAt
-                  ? `آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}`
-                  : 'برای دریافت سفارش‌های واقعی سایت، اطلاعات REST API ووکامرس را وارد کنید.'}
+              ? `متصل مستقیم با نشست وردپرس در پیشخوان (${connection.siteUrl}) · واحد پایه فروشگاه: ${connection.storeCurrencyCode === 'IRR' ? 'ریال (IRR)' : 'تومان (IRT)'}${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
+              : isSignedInWithWp
+                ? `ورود تاییدشده با حساب وردپرس (${connection.wpUser?.displayName || connection.wpUser?.username || 'مدیر'}) · واحد پایه: ${connection.storeCurrencyCode === 'IRR' ? 'ریال (IRR)' : 'تومان (IRT)'}${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
+                : connection.mode === 'live'
+                  ? `اتصال موقت REST API (فقط در همین نشست) · واحد پایه: ${connection.storeCurrencyCode === 'IRR' ? 'ریال (IRR)' : 'تومان (IRT)'}`
+                  : envConfigured
+                    ? 'کلیدهای فروشگاه روی سرور تنظیم شده‌اند — برای مشاهده اطلاعات واقعی با حساب مدیر وردپرس وارد شوید.'
+                    : 'برای اتصال امن بدون ذخیره کلید ووکامرس روی گوشی، با حساب مدیر وردپرس وارد شوید.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          {!isServerManaged && connection.mode === 'live' && (
+          {!isWpPlugin && isSignedInWithWp && (
             <button
               type="button"
-              onClick={() => setShowConnectionForm((prev) => !prev)}
-              className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+              onClick={() => void onWpLogout()}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
-              {showConnectionForm ? 'بستن فرم اتصال' : 'ویرایش اطلاعات اتصال'}
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>خروج از حساب</span>
             </button>
           )}
-          {connection.mode === 'live' && !isServerManaged && (
+          {connection.mode === 'live' && !isWpPlugin && (
             <button
               type="button"
               onClick={onSwitchToDemo}
@@ -254,8 +288,99 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* WooCommerce Connection Form (hidden when managed via server Secrets, collapsible once connected on device) */}
-      {shouldRenderForm && (
+      {/* Primary Recommended Auth: WordPress Application Password */}
+      {!isWpPlugin && !isSignedInWithWp && (
+        <form
+          onSubmit={handleWpLoginSubmit}
+          className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4"
+        >
+          <div className="space-y-1">
+            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <KeyRound className="h-4.5 w-4.5 text-teal-600 dark:text-teal-400" aria-hidden="true" />
+              <span>ورود امن با حساب مدیر وردپرس</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-6">
+              کلیدهای اصلی ووکامرس در اپلیکیشن اندروید ذخیره نمی‌شوند. کافی است از مسیر «کاربران ← شناسنامه ← گذرواژه‌های برنامه» در وردپرس یک رمز برنامه بسازید و اینجا وارد کنید.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+            <div className="space-y-1.5">
+              <label htmlFor="wp-site-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                آدرس سایت (HTTPS)
+              </label>
+              <input
+                id="wp-site-url"
+                type="url"
+                dir="ltr"
+                value={siteUrl}
+                onChange={(e) => setSiteUrl(e.target.value)}
+                placeholder="https://zebilo.ir"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono-code text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="wp-username" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                نام کاربری وردپرس
+              </label>
+              <input
+                id="wp-username"
+                type="text"
+                dir="ltr"
+                autoComplete="username"
+                value={wpUsername}
+                onChange={(e) => setWpUsername(e.target.value)}
+                placeholder="admin"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono-code text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="wp-app-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                رمز برنامه (Application Password)
+              </label>
+              <input
+                id="wp-app-password"
+                type="password"
+                dir="ltr"
+                autoComplete="current-password"
+                value={wpAppPassword}
+                onChange={(e) => setWpAppPassword(e.target.value)}
+                placeholder="xxxx xxxx xxxx xxxx"
+                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono-code text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600"
+              />
+            </div>
+          </div>
+
+          {wpLoginError && (
+            <p className="text-xs font-medium text-rose-700 dark:text-rose-400">{wpLoginError}</p>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <button
+              type="submit"
+              disabled={syncing}
+              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer"
+            >
+              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              <span>{syncing ? 'در حال تایید هویت...' : 'ورود امن به فروشگاه'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowLegacyApiForm((prev) => !prev)}
+              className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <span>اتصال موقت با کلید REST API</span>
+              {showLegacyApiForm ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Optional session-only REST API fallback (never saved on device) */}
+      {!isWpPlugin && !isSignedInWithWp && showLegacyApiForm && (
       <form
         onSubmit={handleSubmit}
         className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5"
@@ -332,17 +457,9 @@ export function SettingsView({
           </div>
         </div>
 
-        <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={rememberOnDevice}
-            onChange={(e) => setRememberOnDevice(e.target.checked)}
-            className="mt-0.5 h-4 w-4 rounded accent-teal-700"
-          />
-          <span>
-            ذخیره اطلاعات اتصال روی همین گوشی شخصی (در غیر این صورت فقط تا پایان همین نشست نگه داشته می‌شود)
-          </span>
-        </label>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          این کلیدها فقط در حافظه موقت همین نشست نگهداری می‌شوند و روی گوشی یا مرورگر ذخیره نخواهند شد.
+        </p>
 
         {formError && (
           <p className="text-xs font-medium text-rose-700 dark:text-rose-400">{formError}</p>
@@ -677,6 +794,10 @@ export function SettingsView({
               </button>
             </div>
           </div>
+
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            واحد پایه ثبت‌شده در ووکامرس: <span className="font-semibold text-slate-700 dark:text-slate-300">{connection.storeCurrencyCode === 'IRR' ? 'ریال (IRR)' : 'تومان (IRT)'}</span> — تمام مبلغ‌ها هنگام نمایش و ذخیره به‌صورت دقیق تبدیل می‌شوند.
+          </p>
 
           <div className="flex items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-300">

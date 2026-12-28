@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { X, Phone, MapPin, Mail, MessageSquarePlus, Check, Copy } from 'lucide-react';
-import type { CurrencyUnit, Order, OrderStatus } from '../types';
+import type { CurrencyUnit, Order, OrderStatus, StoreCurrencyCode } from '../types';
 import {
   STATUS_LABELS,
   formatCurrency,
@@ -13,6 +13,8 @@ import { StatusText } from './StatusText';
 interface OrderDetailSheetProps {
   order: Order | null;
   currency: CurrencyUnit;
+  baseCurrency?: StoreCurrencyCode;
+  loadingNotes?: boolean;
   saving: boolean;
   onClose: () => void;
   onUpdateStatus: (orderId: number, status: OrderStatus) => Promise<void>;
@@ -32,6 +34,8 @@ const ACTIONABLE_STATUSES: OrderStatus[] = [
 export function OrderDetailSheet({
   order,
   currency,
+  baseCurrency = 'IRT',
+  loadingNotes = false,
   saving,
   onClose,
   onUpdateStatus,
@@ -236,11 +240,11 @@ export function OrderDetailSheet({
                       {item.name}
                     </p>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                      {formatNumber(item.quantity)} × {formatCurrency(item.price, currency)}
+                      {formatNumber(item.quantity)} × {formatCurrency(item.price, currency, baseCurrency)}
                     </p>
                   </div>
                   <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap shrink-0">
-                    {formatCurrency(item.total, currency)}
+                    {formatCurrency(item.total, currency, baseCurrency)}
                   </span>
                 </li>
               ))}
@@ -249,29 +253,29 @@ export function OrderDetailSheet({
             <dl className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2 text-xs">
               <div className="flex justify-between text-slate-600 dark:text-slate-400">
                 <dt>جمع اقلام</dt>
-                <dd className="tabular-nums">{formatCurrency(subtotal, currency)}</dd>
+                <dd className="tabular-nums">{formatCurrency(subtotal, currency, baseCurrency)}</dd>
               </div>
               {order.discountTotal > 0 && (
                 <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
                   <dt>تخفیف</dt>
-                  <dd className="tabular-nums">-{formatCurrency(order.discountTotal, currency)}</dd>
+                  <dd className="tabular-nums">-{formatCurrency(order.discountTotal, currency, baseCurrency)}</dd>
                 </div>
               )}
               <div className="flex justify-between text-slate-600 dark:text-slate-400">
                 <dt>هزینه ارسال</dt>
                 <dd className="tabular-nums">
-                  {order.shippingTotal === 0 ? 'رایگان' : formatCurrency(order.shippingTotal, currency)}
+                  {order.shippingTotal === 0 ? 'رایگان' : formatCurrency(order.shippingTotal, currency, baseCurrency)}
                 </dd>
               </div>
               {order.refundedTotal > 0 && (
                 <div className="flex justify-between text-rose-700 dark:text-rose-400">
                   <dt>مبلغ مسترد شده</dt>
-                  <dd className="tabular-nums">-{formatCurrency(order.refundedTotal, currency)}</dd>
+                  <dd className="tabular-nums">-{formatCurrency(order.refundedTotal, currency, baseCurrency)}</dd>
                 </div>
               )}
               <div className="flex justify-between pt-2 border-t border-slate-200 dark:border-slate-700 text-sm font-bold text-slate-900 dark:text-slate-100">
                 <dt>مبلغ نهایی سفارش</dt>
-                <dd className="tabular-nums">{formatCurrency(order.total, currency)}</dd>
+                <dd className="tabular-nums">{formatCurrency(order.total, currency, baseCurrency)}</dd>
               </div>
             </dl>
           </section>
@@ -281,6 +285,9 @@ export function OrderDetailSheet({
             <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
               یادداشت‌های سفارش و کد رهگیری
             </h3>
+            {loadingNotes && (
+              <p className="text-xs text-slate-400 dark:text-slate-500">در حال دریافت یادداشت‌ها از ووکامرس...</p>
+            )}
             {order.notes.length > 0 && (
               <ul className="space-y-2">
                 {order.notes.map((note) => (

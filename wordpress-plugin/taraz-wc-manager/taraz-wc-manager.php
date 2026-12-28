@@ -1,8 +1,8 @@
 <?php
 /**
- * Plugin Name:       تراز — مدیریت سفارش‌ها و گزارش‌های ووکامرس
- * Description:       همان داشبورد موبایل‌محور و گزارش‌های مدیریتی «تراز» به‌صورت مستقیم داخل پیشخوان وردپرس، بدون نیاز به کلید REST API.
- * Version:           1.0.0
+ * Plugin Name:       تراز — مرکز مدیریت و گزارش‌های ووکامرس
+ * Description:       مدیریت سفارش‌ها، محصولات و گزارش‌های «تراز» داخل پیشخوان وردپرس همراه با احراز هویت امن مبتنی بر وردپرس، صفحه‌بندی واقعی و دیتابیس مرکزی.
+ * Version:           1.1.0
  * Author:            تراز
  * Text Domain:       taraz-wc-manager
  * Requires at least: 6.0
@@ -14,9 +14,18 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'TARAZ_WC_VERSION', '1.0.0' );
+define( 'TARAZ_WC_VERSION', '1.1.0' );
 define( 'TARAZ_WC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'TARAZ_WC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
+
+require_once TARAZ_WC_PLUGIN_DIR . 'includes/class-taraz-db.php';
+
+register_activation_hook( __FILE__, function () {
+	taraz_db_migrate();
+	taraz_audit_log( 'plugin_activated', 'افزونه تراز فعال و ساختار دیتابیس به‌روزرسانی شد.' );
+} );
+
+add_action( 'plugins_loaded', 'taraz_db_maybe_migrate' );
 
 // Declare WooCommerce HPOS (High-Performance Order Storage) compatibility.
 add_action( 'before_woocommerce_init', function () {
@@ -25,8 +34,51 @@ add_action( 'before_woocommerce_init', function () {
 	}
 } );
 
-function taraz_wc_can_manage() {
+function taraz_wc_current_user_can_manage() {
 	return current_user_can( 'manage_woocommerce' ) || current_user_can( 'manage_options' );
+}
+
+/**
+ * Authorize REST requests via EITHER:
+ * 1) Authenticated wp-admin cookie + wp_rest nonce, OR
+ * 2) Revocable Taraz Bearer session issued from WordPress Application Password login.
+ */
+function taraz_wc_can_manage( WP_REST_Request $request = null ) {
+	if ( taraz_wc_current_user_can_manage() ) {
+		return true;
+	}
+	$bearer = taraz_get_bearer_token();
+	if ( $bearer !== '' ) {
+		$validated = taraz_session_validate_bearer( $bearer );
+		if ( $validated && isset( $validated['user'] ) && $validated['user'] instanceof WP_User ) {
+			wp_set_current_user( $validated['user']->ID );
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Timing-safe secret verification for the independent Okala 3-hour sync reporter.
+ */
+function taraz_okala_verify_secret( WP_REST_Request $request ) {
+	$configured = (string) get_option( 'taraz_okala_sync_secret', '' );
+	if ( strlen( $configured ) < 16 ) {
+		return new WP_Error(
+			'taraz_okala_unconfigured',
+			'کلید گزارش‌دهی همگام‌سازی اکالا هنوز در تنظیمات افزونه تراز تعریف نشده است.',
+			array( 'status' => 503 )
+		);
+	}
+	$provided = (string) $request->get_header( 'x-taraz-sync-secret' );
+	if ( $provided === '' || ! hash_equals( $configured, $provided ) ) {
+		return new WP_Error(
+			'taraz_okala_unauthorized',
+			'کلید گزارش‌دهی نامعتبر است.',
+			array( 'status' => 401 )
+		);
+	}
+	return true;
 }
 
 function taraz_wc_allowed_statuses() {
@@ -43,13 +95,14 @@ function taraz_wc_allowed_statuses() {
 
 // Register top-level admin menu right below WooCommerce.
 add_action( 'admin_menu', function () {
-	if ( ! taraz_wc_can_manage() ) {
+	if ( ! taraz_wc_current_user_can_manage() ) {
 		return;
 	}
+	$cap = current_user_can( 'manage_woocommerce' ) ? 'manage_woocommerce' : 'manage_options';
 	add_menu_page(
 		'تراز — مدیریت و گزارش‌های فروش',
 		'تراز (گزارش‌ها)',
-		'manage_woocommerce',
+		$cap,
 		'taraz-wc-manager',
 		'taraz_wc_render_admin_page',
 		'dashicons-chart-bar',
@@ -59,7 +112,7 @@ add_action( 'admin_menu', function () {
 
 // Notice if WooCommerce is inactive.
 add_action( 'admin_notices', function () {
-	if ( ! class_exists( 'WooCommerce' ) && taraz_wc_can_manage() ) {
+	if ( ! class_exists( 'WooCommerce' ) && taraz_wc_current_user_can_manage() ) {
 		echo '<div class="notice notice-warning"><p>افزونه <strong>تراز</strong> برای نمایش گزارش‌ها و مدیریت سفارش‌ها نیاز به فعال بودن <strong>ووکامرس</strong> دارد.</p></div>';
 	}
 } );
@@ -75,7 +128,7 @@ add_action( 'admin_init', function () {
 	if ( sanitize_text_field( wp_unslash( $_GET['taraz_embed'] ) ) !== '1' ) {
 		return;
 	}
-	if ( ! taraz_wc_can_manage() ) {
+	if ( ! taraz_wc_current_user_can_manage() ) {
 		wp_die( 'شما دسترسی لازم برای مشاهده این صفحه را ندارید.', 403 );
 	}
 
@@ -89,14 +142,21 @@ add_action( 'admin_init', function () {
 		wp_die( 'خطا در خواندن فایل‌های افزونه تراز.', 500 );
 	}
 
-	$assets_url = TARAZ_WC_PLUGIN_URL . 'assets/';
-	$config     = array(
-		'restUrl'   => rest_url( 'taraz/v1/' ),
-		'nonce'     => wp_create_nonce( 'wp_rest' ),
-		'siteUrl'   => home_url( '/' ),
-		'storeName' => get_bloginfo( 'name' ) ?: 'فروشگاه من',
-		'currency'  => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
-		'version'   => TARAZ_WC_VERSION,
+	$current_user = wp_get_current_user();
+	$assets_url   = TARAZ_WC_PLUGIN_URL . 'assets/';
+	$config       = array(
+		'restUrl'     => rest_url( 'taraz/v1/' ),
+		'nonce'       => wp_create_nonce( 'wp_rest' ),
+		'siteUrl'     => home_url( '/' ),
+		'storeName'   => get_bloginfo( 'name' ) ?: 'فروشگاه من',
+		'currency'    => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
+		'version'     => TARAZ_WC_VERSION,
+		'dbVersion'   => TARAZ_DB_VERSION,
+		'currentUser' => $current_user && $current_user->ID ? array(
+			'id'          => (int) $current_user->ID,
+			'displayName' => (string) $current_user->display_name,
+			'username'    => (string) $current_user->user_login,
+		) : null,
 	);
 
 	// Rewrite relative ./ paths safely via <base> and inject authenticated REST config.
@@ -121,8 +181,36 @@ add_action( 'admin_init', function () {
 	exit;
 } );
 
+// Download JSON backup directly from wp-admin (nonce protected).
+add_action( 'admin_post_taraz_download_backup', function () {
+	if ( ! taraz_wc_current_user_can_manage() ) {
+		wp_die( 'شما دسترسی لازم ندارید.', 403 );
+	}
+	check_admin_referer( 'taraz_download_backup' );
+	$payload  = taraz_export_backup_data();
+	$filename = 'taraz-backup-' . gmdate( 'Y-m-d' ) . '.json';
+	nocache_headers();
+	header( 'Content-Type: application/json; charset=utf-8' );
+	header( 'Content-Disposition: attachment; filename="' . $filename . '"' );
+	echo wp_json_encode( $payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT );
+	exit;
+} );
+
+// Generate or rotate Okala sync reporting secret from wp-admin.
+add_action( 'admin_post_taraz_rotate_okala_secret', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'فقط مدیر کل سایت مجاز به تغییر این کلید است.', 403 );
+	}
+	check_admin_referer( 'taraz_rotate_okala_secret' );
+	$secret = 'tzs_' . bin2hex( random_bytes( 24 ) );
+	update_option( 'taraz_okala_sync_secret', $secret, false );
+	taraz_audit_log( 'okala_secret_rotated', 'کلید امن گزارش‌دهی همگام‌سازی اکالا بازتولید شد.' );
+	wp_safe_redirect( admin_url( 'admin.php?page=taraz-wc-manager&taraz_secret_updated=1' ) );
+	exit;
+} );
+
 function taraz_wc_render_admin_page() {
-	if ( ! taraz_wc_can_manage() ) {
+	if ( ! taraz_wc_current_user_can_manage() ) {
 		wp_die( 'شما دسترسی لازم برای مشاهده این صفحه را ندارید.', 403 );
 	}
 
@@ -131,20 +219,25 @@ function taraz_wc_render_admin_page() {
 		return;
 	}
 
-	$embed_url = admin_url( 'admin.php?page=taraz-wc-manager&taraz_embed=1' );
+	$embed_url  = admin_url( 'admin.php?page=taraz-wc-manager&taraz_embed=1' );
+	$backup_url = wp_nonce_url( admin_url( 'admin-post.php?action=taraz_download_backup' ), 'taraz_download_backup' );
+	$has_okala  = strlen( (string) get_option( 'taraz_okala_sync_secret', '' ) ) >= 16;
 	?>
 	<style>
 		#wpcontent { padding-left: 0 !important; padding-right: 0 !important; }
 		#wpbody-content { padding-bottom: 0 !important; }
 		.taraz-admin-toolbar {
 			display: flex;
+			flex-wrap: wrap;
 			align-items: center;
 			justify-content: space-between;
+			gap: 8px;
 			padding: 8px 16px;
 			background: #ffffff;
 			border-bottom: 1px solid #e2e8f0;
 			font-family: inherit;
 		}
+		.taraz-admin-actions { display: flex; align-items: center; gap: 8px; }
 		.taraz-admin-frame {
 			width: 100%;
 			height: calc(100vh - 76px);
@@ -155,10 +248,29 @@ function taraz_wc_render_admin_page() {
 		}
 	</style>
 	<div class="taraz-admin-toolbar">
-		<span style="font-weight: 600; color: #0f172a;">تراز — داشبورد مدیریت و گزارش‌های فروش</span>
-		<a class="button button-secondary" href="<?php echo esc_url( $embed_url ); ?>" target="_blank" rel="noopener noreferrer">
-			باز کردن تمام‌صفحه
-		</a>
+		<span style="font-weight: 600; color: #0f172a;">
+			تراز v<?php echo esc_html( TARAZ_WC_VERSION ); ?> — داشبورد مدیریت و گزارش‌های فروش
+			<?php if ( isset( $_GET['taraz_secret_updated'] ) ) : ?>
+				<span style="color: #047857; font-weight: 400; margin-right: 8px;">(کلید گزارش اکالا به‌روزرسانی شد)</span>
+			<?php endif; ?>
+		</span>
+		<div class="taraz-admin-actions">
+			<a class="button button-secondary" href="<?php echo esc_url( $backup_url ); ?>">
+				پشتیبان JSON دیتابیس تراز
+			</a>
+			<?php if ( current_user_can( 'manage_options' ) ) : ?>
+				<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin:0;">
+					<input type="hidden" name="action" value="taraz_rotate_okala_secret" />
+					<?php wp_nonce_field( 'taraz_rotate_okala_secret' ); ?>
+					<button type="submit" class="button button-secondary">
+						<?php echo $has_okala ? 'بازتولید کلید اکالا' : 'ساخت کلید گزارش اکالا'; ?>
+					</button>
+				</form>
+			<?php endif; ?>
+			<a class="button button-secondary" href="<?php echo esc_url( $embed_url ); ?>" target="_blank" rel="noopener noreferrer">
+				باز کردن تمام‌صفحه
+			</a>
+		</div>
 	</div>
 	<iframe
 		class="taraz-admin-frame"
@@ -169,8 +281,51 @@ function taraz_wc_render_admin_page() {
 	<?php
 }
 
-// Register authenticated REST API routes under /wp-json/taraz/v1/
+// Register REST API routes under /wp-json/taraz/v1/
 add_action( 'rest_api_init', function () {
+	// Minimal public capability discovery (NO PII, NO secrets).
+	register_rest_route(
+		'taraz/v1',
+		'/status',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => '__return_true',
+			'callback'            => 'taraz_wc_rest_status',
+		)
+	);
+
+	// WordPress Application Password login -> revocable Taraz Bearer session.
+	register_rest_route(
+		'taraz/v1',
+		'/auth/login',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'permission_callback' => '__return_true',
+			'callback'            => 'taraz_wc_rest_auth_login',
+		)
+	);
+
+	register_rest_route(
+		'taraz/v1',
+		'/auth/me',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_auth_me',
+		)
+	);
+
+	register_rest_route(
+		'taraz/v1',
+		'/auth/logout',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_auth_logout',
+		)
+	);
+
+	// Core store sync & paginated read endpoints.
 	register_rest_route(
 		'taraz/v1',
 		'/sync',
@@ -181,6 +336,37 @@ add_action( 'rest_api_init', function () {
 		)
 	);
 
+	register_rest_route(
+		'taraz/v1',
+		'/orders',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_list_orders',
+		)
+	);
+
+	register_rest_route(
+		'taraz/v1',
+		'/orders/(?P<id>\d+)/notes',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_order_notes',
+		)
+	);
+
+	register_rest_route(
+		'taraz/v1',
+		'/products',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_list_products',
+		)
+	);
+
+	// Authenticated mutations with idempotency support.
 	register_rest_route(
 		'taraz/v1',
 		'/orders/update',
@@ -200,7 +386,167 @@ add_action( 'rest_api_init', function () {
 			'callback'            => 'taraz_wc_rest_update_product',
 		)
 	);
+
+	// Backup & audit diagnostics.
+	register_rest_route(
+		'taraz/v1',
+		'/backup/export',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_backup_export',
+		)
+	);
+
+	// Okala sync reporting infrastructure stub (no sync logic implemented in Phase 1).
+	register_rest_route(
+		'taraz/v1',
+		'/okala/report',
+		array(
+			'methods'             => WP_REST_Server::CREATABLE,
+			'permission_callback' => 'taraz_okala_verify_secret',
+			'callback'            => 'taraz_wc_rest_okala_report',
+		)
+	);
+
+	register_rest_route(
+		'taraz/v1',
+		'/okala/runs',
+		array(
+			'methods'             => WP_REST_Server::READABLE,
+			'permission_callback' => 'taraz_wc_can_manage',
+			'callback'            => 'taraz_wc_rest_okala_runs',
+		)
+	);
 } );
+
+function taraz_wc_rest_status() {
+	return rest_ensure_response(
+		array(
+			'ok'            => true,
+			'plugin'        => 'taraz-wc-manager',
+			'version'       => TARAZ_WC_VERSION,
+			'dbVersion'     => TARAZ_DB_VERSION,
+			'storeName'     => get_bloginfo( 'name' ) ?: 'فروشگاه من',
+			'storeCurrency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
+			'authModes'     => array( 'wp-cookie-nonce', 'wp-app-password-bearer' ),
+		)
+	);
+}
+
+function taraz_wc_rest_auth_login( WP_REST_Request $request ) {
+	if ( ! is_ssl() && ! apply_filters( 'taraz_allow_http_auth', false ) ) {
+		return new WP_REST_Response(
+			array( 'ok' => false, 'error' => 'ورود امن فقط از طریق HTTPS مجاز است.' ),
+			400
+		);
+	}
+
+	if ( ! function_exists( 'wp_authenticate_application_password' ) ) {
+		return new WP_REST_Response(
+			array( 'ok' => false, 'error' => 'قابلیت Application Password در این نسخه وردپرس فعال نیست.' ),
+			501
+		);
+	}
+
+	$username = sanitize_user( (string) $request->get_param( 'username' ) );
+	$password = (string) $request->get_param( 'applicationPassword' );
+	$device   = sanitize_text_field( (string) $request->get_param( 'deviceName' ) );
+	$platform = sanitize_key( (string) $request->get_param( 'platform' ) );
+
+	if ( $username === '' || trim( $password ) === '' ) {
+		return new WP_REST_Response(
+			array( 'ok' => false, 'error' => 'نام کاربری و رمز برنامه (Application Password) الزامی هستند.' ),
+			400
+		);
+	}
+
+	$clean_password = preg_replace( '/\s+/', '', $password );
+	$user           = wp_authenticate_application_password( null, $username, $clean_password );
+	if ( is_wp_error( $user ) || ! $user instanceof WP_User ) {
+		taraz_audit_log(
+			'auth_login_failed',
+			'تلاش ناموفق برای ورود با رمز برنامه وردپرس.',
+			array(
+				'severity' => 'warning',
+				'context'  => array( 'username' => $username, 'platform' => $platform ),
+			)
+		);
+		return new WP_REST_Response(
+			array( 'ok' => false, 'error' => 'نام کاربری یا رمز برنامه وردپرس نامعتبر است.' ),
+			401
+		);
+	}
+
+	if ( ! user_can( $user, 'manage_woocommerce' ) && ! user_can( $user, 'manage_options' ) ) {
+		return new WP_REST_Response(
+			array( 'ok' => false, 'error' => 'این حساب کاربری مجوز مدیریت فروشگاه ووکامرس ندارد.' ),
+			403
+		);
+	}
+
+	$ttl     = $platform === 'android' ? 30 * DAY_IN_SECONDS : 12 * HOUR_IN_SECONDS;
+	$session = taraz_session_create( $user->ID, $device ?: 'Taraz Client', $platform ?: 'web', $ttl );
+	if ( ! $session ) {
+		return new WP_REST_Response(
+			array( 'ok' => false, 'error' => 'خطا در ایجاد نشست امن در دیتابیس وردپرس.' ),
+			500
+		);
+	}
+
+	taraz_audit_log(
+		'auth_login_success',
+		'ورود موفق مدیر از طریق احراز هویت وردپرس.',
+		array(
+			'actor_user_id' => $user->ID,
+			'entity_type'   => 'session',
+			'entity_id'     => $session['sessionId'],
+			'context'       => array( 'platform' => $platform ?: 'web' ),
+		)
+	);
+
+	return rest_ensure_response(
+		array(
+			'ok'            => true,
+			'token'         => $session['token'],
+			'expiresAt'     => $session['expiresAt'],
+			'siteUrl'       => home_url( '/' ),
+			'storeName'     => get_bloginfo( 'name' ) ?: 'فروشگاه من',
+			'storeCurrency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
+			'user'          => array(
+				'id'          => (int) $user->ID,
+				'displayName' => (string) $user->display_name,
+				'username'    => (string) $user->user_login,
+			),
+		)
+	);
+}
+
+function taraz_wc_rest_auth_me() {
+	$user = wp_get_current_user();
+	return rest_ensure_response(
+		array(
+			'ok'            => true,
+			'siteUrl'       => home_url( '/' ),
+			'storeName'     => get_bloginfo( 'name' ) ?: 'فروشگاه من',
+			'storeCurrency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
+			'user'          => array(
+				'id'          => (int) $user->ID,
+				'displayName' => (string) $user->display_name,
+				'username'    => (string) $user->user_login,
+			),
+		)
+	);
+}
+
+function taraz_wc_rest_auth_logout() {
+	$bearer = taraz_get_bearer_token();
+	if ( $bearer !== '' ) {
+		taraz_session_revoke_token( $bearer );
+	}
+	taraz_audit_log( 'auth_logout', 'خروج مدیر و ابطال نشست.' );
+	return rest_ensure_response( array( 'ok' => true ) );
+}
 
 function taraz_wc_map_product( WC_Product $product ) {
 	$image_id  = $product->get_image_id();
@@ -208,11 +554,17 @@ function taraz_wc_map_product( WC_Product $product ) {
 	$cat_names = wp_get_post_terms( $product->get_id(), 'product_cat', array( 'fields' => 'names' ) );
 	$category  = ( ! is_wp_error( $cat_names ) && ! empty( $cat_names ) ) ? (string) $cat_names[0] : 'عمومی';
 
-	$raw_stock = $product->get_stock_quantity();
-	if ( $raw_stock === null ) {
-		$stock_qty = $product->get_stock_status() === 'outofstock' ? 0 : 25;
-	} else {
+	$manage_stock = (bool) $product->get_manage_stock();
+	$stock_status = (string) $product->get_stock_status();
+	$raw_stock    = $product->get_stock_quantity();
+
+	if ( $manage_stock && $raw_stock !== null ) {
 		$stock_qty = max( 0, (int) $raw_stock );
+	} elseif ( $stock_status === 'outofstock' ) {
+		$stock_qty = 0;
+	} else {
+		// Do NOT fabricate a fake quantity (like 25) for unmanaged products.
+		$stock_qty = null;
 	}
 
 	$low_threshold = (int) $product->get_low_stock_amount();
@@ -226,6 +578,8 @@ function taraz_wc_map_product( WC_Product $product ) {
 		'sku'               => $product->get_sku() ?: ( 'WC-' . $product->get_id() ),
 		'category'          => $category,
 		'price'             => (float) ( $product->get_price() !== '' ? $product->get_price() : $product->get_regular_price() ),
+		'manageStock'       => $manage_stock,
+		'stockStatus'       => in_array( $stock_status, array( 'instock', 'outofstock', 'onbackorder' ), true ) ? $stock_status : 'instock',
 		'stockQuantity'     => $stock_qty,
 		'lowStockThreshold' => $low_threshold,
 		'totalSales'        => (int) $product->get_total_sales(),
@@ -249,37 +603,25 @@ function taraz_wc_map_order( WC_Order $order, array $category_map ) {
 		if ( ! $item instanceof WC_Order_Item_Product ) {
 			continue;
 		}
-		$pid   = (int) $item->get_product_id();
-		$qty   = max( 1, (int) $item->get_quantity() );
-		$total = (float) $item->get_total();
+		$pid      = (int) $item->get_product_id();
+		$qty      = max( 1, (int) $item->get_quantity() );
+		$subtotal = (float) $item->get_subtotal();
+		$total    = (float) $item->get_total();
+		// Unified unit price rule: pre-discount line subtotal / qty, fallback to total / qty.
+		$unit_price = $subtotal > 0 ? round( $subtotal / $qty ) : round( $total / $qty );
+
 		$items[] = array(
 			'productId' => $pid,
 			'name'      => (string) $item->get_name(),
 			'category'  => isset( $category_map[ $pid ] ) ? $category_map[ $pid ] : 'فروشگاه',
 			'quantity'  => $qty,
-			'price'     => $qty > 0 ? round( $total / $qty ) : 0,
+			'price'     => $unit_price,
+			'subtotal'  => $subtotal,
 			'total'     => $total,
 		);
 	}
 
-	$notes = array();
-	if ( function_exists( 'wc_get_order_notes' ) ) {
-		$raw_notes = wc_get_order_notes(
-			array(
-				'order_id' => $order->get_id(),
-				'limit'    => 10,
-			)
-		);
-		foreach ( $raw_notes as $note ) {
-			$notes[] = array(
-				'id'           => 'wc-note-' . absint( $note->id ),
-				'text'         => wp_strip_all_tags( (string) $note->content ),
-				'createdAt'    => $note->date_created ? $note->date_created->date( 'c' ) : gmdate( 'c' ),
-				'customerNote' => (bool) $note->customer_note,
-			);
-		}
-	}
-
+	// Notes are intentionally lazy-loaded via /orders/{id}/notes to avoid N+1 DB queries.
 	return array(
 		'id'                 => (int) $order->get_id(),
 		'number'             => (string) $order->get_order_number(),
@@ -297,7 +639,92 @@ function taraz_wc_map_order( WC_Order $order, array $category_map ) {
 		'address'            => (string) $order->get_billing_address_1(),
 		'customerId'         => (int) $order->get_customer_id(),
 		'items'              => $items,
-		'notes'              => $notes,
+		'notes'              => array(),
+		'notesLoaded'        => false,
+	);
+}
+
+function taraz_wc_query_paginated_products( $page = 1, $per_page = 100 ) {
+	$page     = max( 1, (int) $page );
+	$per_page = max( 1, min( 100, (int) $per_page ) );
+
+	$result = wc_get_products(
+		array(
+			'status'   => 'publish',
+			'limit'    => $per_page,
+			'page'     => $page,
+			'orderby'  => 'date',
+			'order'    => 'DESC',
+			'paginate' => true,
+		)
+	);
+
+	$items       = is_object( $result ) && isset( $result->products ) ? $result->products : array();
+	$total       = is_object( $result ) && isset( $result->total ) ? (int) $result->total : count( $items );
+	$total_pages = is_object( $result ) && isset( $result->max_num_pages ) ? (int) $result->max_num_pages : 1;
+
+	$products     = array();
+	$category_map = array();
+	foreach ( $items as $product ) {
+		if ( ! $product instanceof WC_Product ) {
+			continue;
+		}
+		$mapped                        = taraz_wc_map_product( $product );
+		$products[]                    = $mapped;
+		$category_map[ $mapped['id'] ] = $mapped['category'];
+	}
+
+	return array(
+		'items'        => $products,
+		'category_map' => $category_map,
+		'meta'         => array(
+			'page'       => $page,
+			'perPage'    => $per_page,
+			'total'      => $total,
+			'totalPages' => max( 1, $total_pages ),
+			'hasMore'    => $page < $total_pages,
+		),
+	);
+}
+
+function taraz_wc_query_paginated_orders( $page = 1, $per_page = 100, array $category_map = array(), $days = 90 ) {
+	$page     = max( 1, (int) $page );
+	$per_page = max( 1, min( 100, (int) $per_page ) );
+	$days     = max( 1, min( 365, (int) $days ) );
+
+	$after  = gmdate( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
+	$result = wc_get_orders(
+		array(
+			'limit'        => $per_page,
+			'page'         => $page,
+			'orderby'      => 'date',
+			'order'        => 'DESC',
+			'date_created' => '>=' . $after,
+			'paginate'     => true,
+		)
+	);
+
+	$items       = is_object( $result ) && isset( $result->orders ) ? $result->orders : array();
+	$total       = is_object( $result ) && isset( $result->total ) ? (int) $result->total : count( $items );
+	$total_pages = is_object( $result ) && isset( $result->max_num_pages ) ? (int) $result->max_num_pages : 1;
+
+	$orders = array();
+	foreach ( $items as $order ) {
+		if ( ! $order instanceof WC_Order ) {
+			continue;
+		}
+		$orders[] = taraz_wc_map_order( $order, $category_map );
+	}
+
+	return array(
+		'items' => $orders,
+		'meta'  => array(
+			'page'       => $page,
+			'perPage'    => $per_page,
+			'total'      => $total,
+			'totalPages' => max( 1, $total_pages ),
+			'hasMore'    => $page < $total_pages,
+		),
 	);
 }
 
@@ -306,61 +733,107 @@ function taraz_wc_rest_sync( WP_REST_Request $request ) {
 		return new WP_REST_Response( array( 'ok' => false, 'error' => 'ووکامرس فعال نیست.' ), 400 );
 	}
 
-	$per_page = absint( $request->get_param( 'per_page' ) );
-	if ( $per_page === 1 ) {
+	$per_page_param = absint( $request->get_param( 'per_page' ) );
+	if ( $per_page_param === 1 ) {
 		return rest_ensure_response(
 			array(
-				'ok'       => true,
-				'syncedAt' => gmdate( 'c' ),
+				'ok'            => true,
+				'syncedAt'      => gmdate( 'c' ),
+				'storeCurrency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
 			)
 		);
 	}
 
-	$raw_products = wc_get_products(
-		array(
-			'status'  => 'publish',
-			'limit'   => 200,
-			'orderby' => 'date',
-			'order'   => 'DESC',
-		)
-	);
+	$orders_page   = max( 1, absint( $request->get_param( 'orders_page' ) ) ?: 1 );
+	$products_page = max( 1, absint( $request->get_param( 'products_page' ) ) ?: 1 );
+	$per_page      = $per_page_param > 0 ? min( 100, $per_page_param ) : 100;
+	$days          = absint( $request->get_param( 'days' ) ) ?: 90;
 
-	$products     = array();
-	$category_map = array();
-	foreach ( $raw_products as $product ) {
-		if ( ! $product instanceof WC_Product ) {
-			continue;
-		}
-		$mapped                                 = taraz_wc_map_product( $product );
-		$products[]                             = $mapped;
-		$category_map[ $mapped['id'] ]          = $mapped['category'];
-	}
-
-	$ninety_days_ago = gmdate( 'Y-m-d H:i:s', time() - ( 90 * DAY_IN_SECONDS ) );
-	$raw_orders      = wc_get_orders(
-		array(
-			'limit'        => 150,
-			'orderby'      => 'date',
-			'order'        => 'DESC',
-			'date_created' => '>=' . $ninety_days_ago,
-		)
-	);
-
-	$orders = array();
-	foreach ( $raw_orders as $order ) {
-		if ( ! $order instanceof WC_Order ) {
-			continue;
-		}
-		$orders[] = taraz_wc_map_order( $order, $category_map );
-	}
+	$products_res = taraz_wc_query_paginated_products( $products_page, $per_page );
+	$orders_res   = taraz_wc_query_paginated_orders( $orders_page, $per_page, $products_res['category_map'], $days );
 
 	return rest_ensure_response(
 		array(
 			'ok'            => true,
 			'syncedAt'      => gmdate( 'c' ),
 			'storeCurrency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
-			'orders'        => $orders,
-			'products'      => $products,
+			'orders'        => $orders_res['items'],
+			'products'      => $products_res['items'],
+			'pagination'    => array(
+				'orders'   => $orders_res['meta'],
+				'products' => $products_res['meta'],
+			),
+		)
+	);
+}
+
+function taraz_wc_rest_list_orders( WP_REST_Request $request ) {
+	if ( ! class_exists( 'WooCommerce' ) ) {
+		return new WP_REST_Response( array( 'ok' => false, 'error' => 'ووکامرس فعال نیست.' ), 400 );
+	}
+	$page     = max( 1, absint( $request->get_param( 'page' ) ) ?: 1 );
+	$per_page = absint( $request->get_param( 'per_page' ) ) ?: 100;
+	$days     = absint( $request->get_param( 'days' ) ) ?: 90;
+
+	$orders_res = taraz_wc_query_paginated_orders( $page, $per_page, array(), $days );
+	return rest_ensure_response(
+		array(
+			'ok'         => true,
+			'orders'     => $orders_res['items'],
+			'pagination' => $orders_res['meta'],
+		)
+	);
+}
+
+function taraz_wc_rest_list_products( WP_REST_Request $request ) {
+	if ( ! class_exists( 'WooCommerce' ) ) {
+		return new WP_REST_Response( array( 'ok' => false, 'error' => 'ووکامرس فعال نیست.' ), 400 );
+	}
+	$page     = max( 1, absint( $request->get_param( 'page' ) ) ?: 1 );
+	$per_page = absint( $request->get_param( 'per_page' ) ) ?: 100;
+
+	$products_res = taraz_wc_query_paginated_products( $page, $per_page );
+	return rest_ensure_response(
+		array(
+			'ok'         => true,
+			'products'   => $products_res['items'],
+			'pagination' => $products_res['meta'],
+		)
+	);
+}
+
+function taraz_wc_rest_order_notes( WP_REST_Request $request ) {
+	if ( ! class_exists( 'WooCommerce' ) || ! function_exists( 'wc_get_order_notes' ) ) {
+		return new WP_REST_Response( array( 'ok' => false, 'error' => 'ووکامرس فعال نیست.' ), 400 );
+	}
+	$order_id = absint( $request->get_param( 'id' ) );
+	if ( $order_id <= 0 ) {
+		return new WP_REST_Response( array( 'ok' => false, 'error' => 'شناسه سفارش نامعتبر است.' ), 400 );
+	}
+	$order = wc_get_order( $order_id );
+	if ( ! $order instanceof WC_Order ) {
+		return new WP_REST_Response( array( 'ok' => false, 'error' => 'سفارش یافت نشد.' ), 404 );
+	}
+	$raw_notes = wc_get_order_notes(
+		array(
+			'order_id' => $order_id,
+			'limit'    => 30,
+		)
+	);
+	$notes = array();
+	foreach ( $raw_notes as $note ) {
+		$notes[] = array(
+			'id'           => 'wc-note-' . absint( $note->id ),
+			'text'         => wp_strip_all_tags( (string) $note->content ),
+			'createdAt'    => $note->date_created ? $note->date_created->date( 'c' ) : gmdate( 'c' ),
+			'customerNote' => (bool) $note->customer_note,
+		);
+	}
+	return rest_ensure_response(
+		array(
+			'ok'      => true,
+			'orderId' => $order_id,
+			'notes'   => $notes,
 		)
 	);
 }
@@ -368,6 +841,14 @@ function taraz_wc_rest_sync( WP_REST_Request $request ) {
 function taraz_wc_rest_update_order( WP_REST_Request $request ) {
 	if ( ! class_exists( 'WooCommerce' ) ) {
 		return new WP_REST_Response( array( 'ok' => false, 'error' => 'ووکامرس فعال نیست.' ), 400 );
+	}
+
+	$idem_key = taraz_extract_idempotency_key( $request );
+	if ( $idem_key !== '' ) {
+		$cached = taraz_idempotency_get( $idem_key, 'orders/update' );
+		if ( $cached !== null ) {
+			return rest_ensure_response( $cached );
+		}
 	}
 
 	$order_id = absint( $request->get_param( 'orderId' ) );
@@ -399,13 +880,24 @@ function taraz_wc_rest_update_order( WP_REST_Request $request ) {
 		$order->add_order_note( mb_substr( $note, 0, 500 ), $customer_note ? 1 : 0, true );
 	}
 
-	return rest_ensure_response(
+	$response = array(
+		'ok'      => true,
+		'orderId' => $order_id,
+		'status'  => $status !== '' ? $status : null,
+	);
+
+	taraz_idempotency_save( $idem_key, 'orders/update', $response, get_current_user_id() );
+	taraz_audit_log(
+		'order_updated',
+		'سفارش از طریق تراز به‌روزرسانی شد.',
 		array(
-			'ok'      => true,
-			'orderId' => $order_id,
-			'status'  => $status !== '' ? $status : null,
+			'entity_type' => 'order',
+			'entity_id'   => $order_id,
+			'context'     => array( 'status' => $status, 'hasNote' => $note !== '', 'customerNote' => $customer_note ),
 		)
 	);
+
+	return rest_ensure_response( $response );
 }
 
 function taraz_wc_rest_update_product( WP_REST_Request $request ) {
@@ -413,8 +905,17 @@ function taraz_wc_rest_update_product( WP_REST_Request $request ) {
 		return new WP_REST_Response( array( 'ok' => false, 'error' => 'ووکامرس فعال نیست.' ), 400 );
 	}
 
+	$idem_key = taraz_extract_idempotency_key( $request );
+	if ( $idem_key !== '' ) {
+		$cached = taraz_idempotency_get( $idem_key, 'products/update' );
+		if ( $cached !== null ) {
+			return rest_ensure_response( $cached );
+		}
+	}
+
 	$product_id     = absint( $request->get_param( 'productId' ) );
 	$stock_quantity = $request->get_param( 'stockQuantity' );
+	$manage_stock   = $request->get_param( 'manageStock' );
 	$price          = $request->get_param( 'price' );
 
 	if ( $product_id <= 0 ) {
@@ -426,14 +927,21 @@ function taraz_wc_rest_update_product( WP_REST_Request $request ) {
 		return new WP_REST_Response( array( 'ok' => false, 'error' => 'محصول یافت نشد.' ), 404 );
 	}
 
-	if ( ! is_numeric( $stock_quantity ) || (int) $stock_quantity < 0 || (int) $stock_quantity > 1000000 ) {
-		return new WP_REST_Response( array( 'ok' => false, 'error' => 'تعداد موجودی باید یک عدد صحیح غیرمنفی باشد.' ), 400 );
+	$saved_qty = $product->get_stock_quantity();
+	if ( $stock_quantity !== null ) {
+		if ( ! is_numeric( $stock_quantity ) || (int) $stock_quantity < 0 || (int) $stock_quantity > 1000000 ) {
+			return new WP_REST_Response( array( 'ok' => false, 'error' => 'تعداد موجودی باید یک عدد صحیح غیرمنفی باشد.' ), 400 );
+		}
+		$qty = (int) $stock_quantity;
+		$product->set_manage_stock( true );
+		$product->set_stock_quantity( $qty );
+		$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
+		$saved_qty = $qty;
+	} elseif ( $manage_stock === false ) {
+		$product->set_manage_stock( false );
+		$product->set_stock_status( 'instock' );
+		$saved_qty = null;
 	}
-
-	$qty = (int) $stock_quantity;
-	$product->set_manage_stock( true );
-	$product->set_stock_quantity( $qty );
-	$product->set_stock_status( $qty > 0 ? 'instock' : 'outofstock' );
 
 	if ( $price !== null ) {
 		if ( ! is_numeric( $price ) || (float) $price < 0 ) {
@@ -446,12 +954,133 @@ function taraz_wc_rest_update_product( WP_REST_Request $request ) {
 
 	$product->save();
 
+	$response = array(
+		'ok'            => true,
+		'productId'     => $product_id,
+		'manageStock'   => (bool) $product->get_manage_stock(),
+		'stockQuantity' => $saved_qty,
+		'price'         => $price !== null ? round( (float) $price ) : null,
+		'storeCurrency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : 'IRT',
+	);
+
+	taraz_idempotency_save( $idem_key, 'products/update', $response, get_current_user_id() );
+	taraz_audit_log(
+		'product_updated',
+		'محصول از طریق تراز به‌روزرسانی شد.',
+		array(
+			'entity_type' => 'product',
+			'entity_id'   => $product_id,
+			'context'     => array( 'stockQuantity' => $saved_qty, 'priceChanged' => $price !== null ),
+		)
+	);
+
+	return rest_ensure_response( $response );
+}
+
+function taraz_wc_rest_backup_export() {
 	return rest_ensure_response(
 		array(
-			'ok'            => true,
-			'productId'     => $product_id,
-			'stockQuantity' => $qty,
-			'price'         => $price !== null ? round( (float) $price ) : null,
+			'ok'     => true,
+			'backup' => taraz_export_backup_data(),
+		)
+	);
+}
+
+/**
+ * Infrastructure endpoint for the existing independent 3-hour Okala sync project.
+ * Does NOT perform any Okala scraping/syncing itself — only records run reports.
+ */
+function taraz_wc_rest_okala_report( WP_REST_Request $request ) {
+	global $wpdb;
+	$table = taraz_table( 'sync_runs' );
+
+	$status              = sanitize_key( (string) $request->get_param( 'status' ) ) ?: 'success';
+	$allowed_run_status  = array( 'success', 'partial', 'error' );
+	if ( ! in_array( $status, $allowed_run_status, true ) ) {
+		$status = 'error';
+	}
+
+	$started_raw = (string) $request->get_param( 'startedAt' );
+	$started_ts  = $started_raw !== '' ? strtotime( $started_raw ) : time();
+	$started_at  = gmdate( 'Y-m-d H:i:s', $started_ts ?: time() );
+
+	$finished_raw = (string) $request->get_param( 'finishedAt' );
+	$finished_ts  = $finished_raw !== '' ? strtotime( $finished_raw ) : time();
+	$finished_at  = gmdate( 'Y-m-d H:i:s', $finished_ts ?: time() );
+
+	$next_raw         = (string) $request->get_param( 'nextExpectedAt' );
+	$next_ts          = $next_raw !== '' ? strtotime( $next_raw ) : ( time() + ( 3 * HOUR_IN_SECONDS ) );
+	$next_expected_at = gmdate( 'Y-m-d H:i:s', $next_ts ?: ( time() + ( 3 * HOUR_IN_SECONDS ) ) );
+
+	$checked_count       = absint( $request->get_param( 'checkedCount' ) );
+	$updated_count       = absint( $request->get_param( 'updatedCount' ) );
+	$price_changed_count = absint( $request->get_param( 'priceChangedCount' ) );
+	$stock_changed_count = absint( $request->get_param( 'stockChangedCount' ) );
+	$error_count         = absint( $request->get_param( 'errorCount' ) );
+	$summary_text        = mb_substr( sanitize_textarea_field( (string) $request->get_param( 'summary' ) ), 0, 1000 );
+	$error_details       = $request->get_param( 'errors' );
+	$error_json          = is_array( $error_details )
+		? wp_json_encode( array_slice( $error_details, 0, 50 ), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES )
+		: null;
+
+	$wpdb->insert(
+		$table,
+		array(
+			'source'              => 'okala',
+			'status'              => $status,
+			'started_at'          => $started_at,
+			'finished_at'         => $finished_at,
+			'next_expected_at'    => $next_expected_at,
+			'checked_count'       => $checked_count,
+			'updated_count'       => $updated_count,
+			'price_changed_count' => $price_changed_count,
+			'stock_changed_count' => $stock_changed_count,
+			'error_count'         => $error_count,
+			'summary_text'        => $summary_text,
+			'error_details_json'  => $error_json,
+			'created_at'          => gmdate( 'Y-m-d H:i:s' ),
+		),
+		array( '%s', '%s', '%s', '%s', '%s', '%d', '%d', '%d', '%d', '%d', '%s', '%s', '%s' )
+	);
+
+	if ( $status === 'error' || $error_count > 0 ) {
+		taraz_audit_log(
+			'okala_sync_issue',
+			'گزارش خطا در اجرای همگام‌سازی اکالا دریافت شد.',
+			array(
+				'severity'    => $status === 'error' ? 'error' : 'warning',
+				'entity_type' => 'sync_run',
+				'entity_id'   => $wpdb->insert_id,
+				'context'     => array( 'errorCount' => $error_count, 'status' => $status ),
+			)
+		);
+	}
+
+	return rest_ensure_response(
+		array(
+			'ok'    => true,
+			'runId' => (int) $wpdb->insert_id,
+		)
+	);
+}
+
+function taraz_wc_rest_okala_runs( WP_REST_Request $request ) {
+	global $wpdb;
+	$table = taraz_table( 'sync_runs' );
+	$limit = max( 1, min( 100, absint( $request->get_param( 'limit' ) ) ?: 20 ) );
+
+	$rows = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT id, source, status, started_at, finished_at, next_expected_at, checked_count, updated_count, price_changed_count, stock_changed_count, error_count, summary_text, error_details_json FROM {$table} WHERE source = 'okala' ORDER BY started_at DESC LIMIT %d",
+			$limit
+		),
+		ARRAY_A
+	);
+
+	return rest_ensure_response(
+		array(
+			'ok'   => true,
+			'runs' => is_array( $rows ) ? $rows : array(),
 		)
 	);
 }

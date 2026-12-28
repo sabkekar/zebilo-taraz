@@ -18,6 +18,7 @@ import type {
   OrderStatus,
   Product,
   StoreConnection,
+  StorePagination,
 } from './types';
 import { DEMO_PRODUCTS, STORE_OWNER_AVATAR, generateDemoOrders } from './data/demoData';
 import {
@@ -35,6 +36,10 @@ import {
   formatNumber,
   getRangeDays,
 } from './utils/analytics';
+import {
+  isProductLowStock,
+  normalizeStoreCurrencyCode,
+} from './utils/currency';
 import { OverviewView } from './components/OverviewView';
 import { OrdersView } from './components/OrdersView';
 import { ReportsView } from './components/ReportsView';
@@ -46,13 +51,21 @@ import {
   getSavedFcmToken,
   initializeNativePushListeners,
   registerTokenWithZebiloPlugin,
+  showBrowserNotification,
 } from './lib/pushNotifications';
 import {
   fetchServerEnvStatus,
+  getWpPluginConfig,
+  isWpPluginMode,
+  wooFetchOrderNotes,
+  wooLoadOrdersPage,
+  wooLoadProductsPage,
   wooSyncStore,
   wooTestConnection,
   wooUpdateOrder,
   wooUpdateProduct,
+  wpLoginWithAppPassword,
+  wpLogoutSession,
 } from './lib/wooClient';
 import {
   type BackgroundMonitorSettings,
@@ -60,7 +73,6 @@ import {
   playOrderAlertChime,
   saveBackgroundMonitorSettings,
 } from './lib/backgroundMonitor';
-import { showBrowserNotification } from './lib/pushNotifications';
 
 const STORAGE_THEME_KEY = 'taraz_theme';
 const STORAGE_CURRENCY_KEY = 'taraz_currency';
@@ -76,36 +88,24 @@ const NAV_ITEMS: { key: NavTab; label: string; icon: typeof LayoutDashboard }[] 
 
 const DEFAULT_CONNECTION: StoreConnection = {
   mode: 'demo',
+  authMode: 'none',
   siteUrl: '',
   consumerKey: '',
   consumerSecret: '',
   storeName: 'فروشگاه نمونه تراز',
+  storeCurrencyCode: 'IRT',
   pushSecret: '',
   rememberOnDevice: false,
   lastSyncedAt: null,
 };
 
-function loadSavedConnection(): StoreConnection {
+function purgeLegacyStoredKeys(): void {
   try {
-    const raw = localStorage.getItem(STORAGE_CONN_KEY);
-    if (!raw) return DEFAULT_CONNECTION;
-    const parsed = JSON.parse(raw) as Partial<StoreConnection>;
-    if (parsed && parsed.siteUrl && parsed.consumerKey && parsed.consumerSecret) {
-      return {
-        mode: parsed.mode === 'live' ? 'live' : 'demo',
-        siteUrl: String(parsed.siteUrl),
-        consumerKey: String(parsed.consumerKey),
-        consumerSecret: String(parsed.consumerSecret),
-        storeName: String(parsed.storeName || 'فروشگاه من'),
-        pushSecret: String(parsed.pushSecret || ''),
-        rememberOnDevice: true,
-        lastSyncedAt: parsed.lastSyncedAt ?? null,
-      };
-    }
+    // Raw WooCommerce API keys are no longer stored on devices.
+    localStorage.removeItem(STORAGE_CONN_KEY);
   } catch {
-    // Ignore storage read errors
+    // Ignore storage errors
   }
-  return DEFAULT_CONNECTION;
 }
 
 export default function App() {
@@ -131,9 +131,16 @@ export default function App() {
     }
   });
 
-  const [connection, setConnection] = useState<StoreConnection>(loadSavedConnection);
+  const [connection, setConnection] = useState<StoreConnection>(DEFAULT_CONNECTION);
+  const [envStatus, setEnvStatus] = useState<{ configured: boolean; siteUrl?: string; storeName?: string }>({
+    configured: false,
+  });
   const [orders, setOrders] = useState<Order[]>(() => generateDemoOrders());
   const [products, setProducts] = useState<Product[]>(DEMO_PRODUCTS);
+  const [pagination, setPagination] = useState<StorePagination | null>(null);
+  const [loadingMoreOrders, setLoadingMoreOrders] = useState(false);
+  const [loadingMoreProducts, setLoadingMoreProducts] = useState(false);
+  const [loadingOrderNotes, setLoadingOrderNotes] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [savingOrder, setSavingOrder] = useState(false);
   const [savingProductId, setSavingProductId] = useState<number | null>(null);
@@ -236,27 +243,36 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connection.mode, connection.siteUrl, connection.pushSecret]);
 
-  // Sync automatically if saved live credentials exist or web server env Secrets are configured
+  // Purge any legacy stored API keys; auto-sync inside wp-admin plugin; discover server env on web.
   useEffect(() => {
-    if (connection.mode === 'live' && connection.siteUrl && connection.consumerKey && connection.consumerSecret) {
-      void syncLiveStore(connection, true);
+    purgeLegacyStoredKeys();
+
+    const wpCfg = getWpPluginConfig();
+    if (wpCfg) {
+      const wpConn: StoreConnection = {
+        mode: 'live',
+        authMode: 'wp-plugin',
+        siteUrl: wpCfg.siteUrl,
+        consumerKey: '',
+        consumerSecret: '',
+        storeName: wpCfg.storeName || 'فروشگاه زبیلو',
+        storeCurrencyCode: normalizeStoreCurrencyCode(wpCfg.currency),
+        pushSecret: '',
+        rememberOnDevice: false,
+        useServerEnv: false,
+        wpUser: wpCfg.currentUser ?? null,
+        lastSyncedAt: null,
+      };
+      void syncLiveStore(wpConn, true);
       return;
     }
+
     void fetchServerEnvStatus().then((status) => {
-      if (status.configured) {
-        const envConn: StoreConnection = {
-          mode: 'live',
-          siteUrl: status.siteUrl || 'https://zebilo.ir',
-          consumerKey: '',
-          consumerSecret: '',
-          storeName: status.storeName || 'فروشگاه زبیلو',
-          pushSecret: '',
-          rememberOnDevice: false,
-          useServerEnv: true,
-          lastSyncedAt: null,
-        };
-        void syncLiveStore(envConn, true);
-      }
+      setEnvStatus({
+        configured: Boolean(status.configured),
+        siteUrl: status.siteUrl,
+        storeName: status.storeName,
+      });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -333,25 +349,17 @@ export default function App() {
 
       setOrders(incomingOrders);
       setProducts(Array.isArray(data.products) ? data.products : []);
+      setPagination(data.pagination ?? null);
+      const detectedCurrency = data.storeCurrency
+        ? normalizeStoreCurrencyCode(data.storeCurrency)
+        : conn.storeCurrencyCode;
       const updatedConn: StoreConnection = {
         ...conn,
         mode: 'live',
+        storeCurrencyCode: detectedCurrency,
         lastSyncedAt: data.syncedAt ?? new Date().toISOString(),
       };
       setConnection(updatedConn);
-      if (updatedConn.rememberOnDevice && !updatedConn.useServerEnv) {
-        try {
-          localStorage.setItem(STORAGE_CONN_KEY, JSON.stringify(updatedConn));
-        } catch {
-          // Ignore storage error
-        }
-      } else {
-        try {
-          localStorage.removeItem(STORAGE_CONN_KEY);
-        } catch {
-          // Ignore
-        }
-      }
       if (!silent) {
         notify('اطلاعات فروشگاه ووکامرس با موفقیت همگام‌سازی شد.', 'success');
       }
@@ -363,6 +371,138 @@ export default function App() {
     } finally {
       setSyncing(false);
     }
+  };
+
+  // Lazy-load order notes only when opening an order sheet (eliminates N+1 DB queries).
+  useEffect(() => {
+    if (selectedOrderId === null || connection.mode !== 'live') return;
+    const target = orders.find((o) => o.id === selectedOrderId);
+    if (!target || target.notesLoaded) return;
+
+    let cancelled = false;
+    setLoadingOrderNotes(true);
+    void wooFetchOrderNotes(
+      {
+        siteUrl: connection.siteUrl,
+        consumerKey: connection.consumerKey,
+        consumerSecret: connection.consumerSecret,
+        useServerEnv: connection.useServerEnv,
+      },
+      selectedOrderId,
+    )
+      .then((notes) => {
+        if (cancelled) return;
+        setOrders((prev) =>
+          prev.map((o) => (o.id === selectedOrderId ? { ...o, notes, notesLoaded: true } : o)),
+        );
+      })
+      .catch(() => {
+        // Ignore silent note fetch errors (e.g. restricted key)
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingOrderNotes(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedOrderId, connection.mode]);
+
+  const handleLoadMoreOrders = async () => {
+    if (!pagination?.orders.hasMore || loadingMoreOrders || connection.mode !== 'live') return;
+    setLoadingMoreOrders(true);
+    try {
+      const nextPage = pagination.orders.page + 1;
+      const res = await wooLoadOrdersPage(
+        {
+          siteUrl: connection.siteUrl,
+          consumerKey: connection.consumerKey,
+          consumerSecret: connection.consumerSecret,
+          useServerEnv: connection.useServerEnv,
+        },
+        nextPage,
+        pagination.orders.perPage,
+      );
+      setOrders((prev) => {
+        const seen = new Set(prev.map((o) => o.id));
+        const extra = res.orders.filter((o) => !seen.has(o.id));
+        return [...prev, ...extra];
+      });
+      setPagination((prev) => (prev ? { ...prev, orders: res.pagination } : null));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در دریافت صفحه بعدی سفارش‌ها.', 'error');
+    } finally {
+      setLoadingMoreOrders(false);
+    }
+  };
+
+  const handleLoadMoreProducts = async () => {
+    if (!pagination?.products.hasMore || loadingMoreProducts || connection.mode !== 'live') return;
+    setLoadingMoreProducts(true);
+    try {
+      const nextPage = pagination.products.page + 1;
+      const res = await wooLoadProductsPage(
+        {
+          siteUrl: connection.siteUrl,
+          consumerKey: connection.consumerKey,
+          consumerSecret: connection.consumerSecret,
+          useServerEnv: connection.useServerEnv,
+        },
+        nextPage,
+        pagination.products.perPage,
+      );
+      setProducts((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const extra = res.products.filter((p) => !seen.has(p.id));
+        return [...prev, ...extra];
+      });
+      setPagination((prev) => (prev ? { ...prev, products: res.pagination } : null));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در دریافت صفحه بعدی محصولات.', 'error');
+    } finally {
+      setLoadingMoreProducts(false);
+    }
+  };
+
+  const handleWpLogin = async (cfg: {
+    siteUrl: string;
+    username: string;
+    applicationPassword: string;
+  }) => {
+    setSyncing(true);
+    try {
+      const login = await wpLoginWithAppPassword(cfg);
+      const nextConn: StoreConnection = {
+        mode: 'live',
+        authMode: 'wp-session',
+        siteUrl: login.siteUrl,
+        consumerKey: '',
+        consumerSecret: '',
+        storeName: login.storeName || envStatus.storeName || 'فروشگاه زبیلو',
+        storeCurrencyCode: normalizeStoreCurrencyCode(login.storeCurrency),
+        pushSecret: '',
+        rememberOnDevice: false,
+        useServerEnv: login.hasServerWooEnv,
+        wpUser: login.user,
+        lastSyncedAt: null,
+      };
+      await syncLiveStore(nextConn, false);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ورود با حساب وردپرس.', 'error');
+      setSyncing(false);
+    }
+  };
+
+  const handleWpLogout = async () => {
+    await wpLogoutSession(connection.siteUrl);
+    knownOrderIdsRef.current = null;
+    setPagination(null);
+    setConnection(DEFAULT_CONNECTION);
+    setOrders(generateDemoOrders());
+    setProducts(DEMO_PRODUCTS);
+    setSelectedOrderId(null);
+    notify('خروج امن انجام شد و نشست شما باطل گردید.', 'success');
   };
 
   const handleTestConnection = async (cfg: {
@@ -391,12 +531,14 @@ export default function App() {
   }) => {
     const nextConn: StoreConnection = {
       mode: 'live',
+      authMode: 'api-key-session',
       siteUrl: cfg.siteUrl,
       consumerKey: cfg.consumerKey,
       consumerSecret: cfg.consumerSecret,
       storeName: cfg.storeName,
+      storeCurrencyCode: 'IRT',
       pushSecret: cfg.pushSecret,
-      rememberOnDevice: cfg.rememberOnDevice,
+      rememberOnDevice: false,
       lastSyncedAt: null,
     };
     await syncLiveStore(nextConn, false);
@@ -411,11 +553,8 @@ export default function App() {
   };
 
   const handleSwitchToDemo = () => {
-    try {
-      localStorage.removeItem(STORAGE_CONN_KEY);
-    } catch {
-      // Ignore
-    }
+    purgeLegacyStoredKeys();
+    setPagination(null);
     setConnection(DEFAULT_CONNECTION);
     setOrders(generateDemoOrders());
     setProducts(DEMO_PRODUCTS);
@@ -488,7 +627,12 @@ export default function App() {
     }
   };
 
-  const handleUpdateProduct = async (productId: number, newStock: number, newPrice: number) => {
+  const handleUpdateProduct = async (
+    productId: number,
+    newStock: number | null,
+    newPriceInBaseCurrency: number,
+    manageStock = true,
+  ) => {
     setSavingProductId(productId);
     try {
       if (connection.mode === 'live') {
@@ -502,13 +646,22 @@ export default function App() {
           {
             productId,
             stockQuantity: newStock,
-            price: currency === 'rial' ? newPrice * 10 : newPrice,
+            manageStock,
+            price: newPriceInBaseCurrency,
           },
         );
       }
       setProducts((prev) =>
         prev.map((p) =>
-          p.id === productId ? { ...p, stockQuantity: newStock, price: newPrice } : p,
+          p.id === productId
+            ? {
+                ...p,
+                stockQuantity: newStock,
+                manageStock: newStock !== null ? true : manageStock,
+                stockStatus: newStock === 0 ? 'outofstock' : 'instock',
+                price: newPriceInBaseCurrency,
+              }
+            : p,
         ),
       );
       notify('تغییرات قیمت و موجودی محصول ذخیره شد.', 'success');
@@ -536,7 +689,7 @@ export default function App() {
     const hourlySales = buildHourlySales(currentOrders);
     const topProducts = buildTopProducts(currentOrders, products, 5);
     const { customers: topCustomers, repeatRatePct } = buildTopCustomers(currentOrders, 8);
-    const lowStockCount = products.filter((p) => p.stockQuantity <= p.lowStockThreshold).length;
+    const lowStockCount = products.filter(isProductLowStock).length;
     const processingTotalCount = orders.filter((o) => o.status === 'processing').length;
 
     return {
@@ -683,12 +836,28 @@ export default function App() {
         </header>
 
         {/* Main Content Viewport */}
-        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-24 lg:pb-10 space-y-5">
+          {!isWpPluginMode() && connection.mode === 'demo' && envStatus.configured && activeTab !== 'settings' && (
+            <div className="p-3.5 sm:px-4 rounded-2xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <p className="text-xs text-teal-900 dark:text-teal-200">
+                برای مشاهده سفارش‌ها و اطلاعات زنده <strong>{envStatus.storeName || 'فروشگاه'}</strong>، با حساب مدیر وردپرس وارد شوید.
+              </p>
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className="min-h-[36px] px-4 rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 text-white text-xs font-medium self-start sm:self-auto whitespace-nowrap cursor-pointer"
+              >
+                ورود با حساب وردپرس
+              </button>
+            </div>
+          )}
+
           {activeTab === 'overview' && (
             <OverviewView
               range={range}
               onRangeChange={setRange}
               currency={currency}
+              baseCurrency={connection.storeCurrencyCode}
               darkMode={darkMode}
               kpi={analytics.kpi}
               todayKpi={analytics.todayKpi}
@@ -711,6 +880,10 @@ export default function App() {
             <OrdersView
               orders={orders}
               currency={currency}
+              baseCurrency={connection.storeCurrencyCode}
+              pagination={pagination?.orders ?? null}
+              loadingMore={loadingMoreOrders}
+              onLoadMore={handleLoadMoreOrders}
               statusFilter={orderStatusFilter}
               onStatusFilterChange={setOrderStatusFilter}
               searchQuery={orderSearchQuery}
@@ -725,6 +898,7 @@ export default function App() {
               range={range === 'today' ? '7d' : range}
               onRangeChange={setRange}
               currency={currency}
+              baseCurrency={connection.storeCurrencyCode}
               darkMode={darkMode}
               kpi={analytics.kpi}
               dailySeries={analytics.dailySeries}
@@ -742,6 +916,10 @@ export default function App() {
             <ProductsView
               products={products}
               currency={currency}
+              baseCurrency={connection.storeCurrencyCode}
+              pagination={pagination?.products ?? null}
+              loadingMore={loadingMoreProducts}
+              onLoadMore={handleLoadMoreProducts}
               savingId={savingProductId}
               onUpdateProduct={handleUpdateProduct}
             />
@@ -750,6 +928,8 @@ export default function App() {
           {activeTab === 'settings' && (
             <SettingsView
               connection={connection}
+              envConfigured={envStatus.configured}
+              envSiteUrl={envStatus.siteUrl}
               currency={currency}
               darkMode={darkMode}
               syncing={syncing}
@@ -757,6 +937,8 @@ export default function App() {
               onBgSettingsChange={setBgSettings}
               onCurrencyChange={setCurrency}
               onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+              onWpLogin={handleWpLogin}
+              onWpLogout={handleWpLogout}
               onTestConnection={handleTestConnection}
               onConnectAndSync={handleConnectAndSync}
               onSwitchToDemo={() => {
@@ -799,6 +981,8 @@ export default function App() {
       <OrderDetailSheet
         order={selectedOrder}
         currency={currency}
+        baseCurrency={connection.storeCurrencyCode}
+        loadingNotes={loadingOrderNotes}
         saving={savingOrder}
         onClose={() => setSelectedOrderId(null)}
         onUpdateStatus={handleUpdateOrderStatus}

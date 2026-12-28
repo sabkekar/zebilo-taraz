@@ -17,6 +17,7 @@ import type {
   DateRangeKey,
   HourlySalesPoint,
   KpiSummary,
+  StoreCurrencyCode,
   TopCustomerStat,
 } from '../types';
 import {
@@ -33,6 +34,7 @@ interface ReportsViewProps {
   range: DateRangeKey;
   onRangeChange: (range: DateRangeKey) => void;
   currency: CurrencyUnit;
+  baseCurrency?: StoreCurrencyCode;
   darkMode: boolean;
   kpi: KpiSummary;
   dailySeries: DailySalesPoint[];
@@ -55,6 +57,7 @@ export function ReportsView({
   range,
   onRangeChange,
   currency,
+  baseCurrency = 'IRT',
   darkMode,
   kpi,
   dailySeries,
@@ -81,7 +84,7 @@ export function ReportsView({
   );
 
   const handleExportDailyCsv = () => {
-    const csv = generateDailyReportCsv(dailySeries, currency);
+    const csv = generateDailyReportCsv(dailySeries, currency, baseCurrency);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -141,7 +144,7 @@ export function ReportsView({
         <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
           <p className="text-xs text-slate-500 dark:text-slate-400">تخفیف‌های اعمال‌شده</p>
           <p className="text-base sm:text-xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-            {formatCompactCurrency(kpi.discountAmount, currency)}
+            {formatCompactCurrency(kpi.discountAmount, currency, baseCurrency)}
           </p>
           <p className="text-[11px] text-slate-400">کسر شده از جمع کل</p>
         </div>
@@ -149,7 +152,7 @@ export function ReportsView({
         <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
           <p className="text-xs text-slate-500 dark:text-slate-400">مرجوعی و استرداد</p>
           <p className="text-base sm:text-xl font-bold text-rose-700 dark:text-rose-400 tabular-nums">
-            {formatCompactCurrency(kpi.refundedAmount, currency)}
+            {formatCompactCurrency(kpi.refundedAmount, currency, baseCurrency)}
           </p>
           <p className="text-[11px] text-slate-400">{formatNumber(kpi.cancelledCount)} لغو/استرداد</p>
         </div>
@@ -160,7 +163,7 @@ export function ReportsView({
             {bestDay ? bestDay.label : '—'}
           </p>
           <p className="text-[11px] text-slate-400 tabular-nums">
-            {bestDay ? formatCurrency(bestDay.revenue, currency) : '—'}
+            {bestDay ? formatCurrency(bestDay.revenue, currency, baseCurrency) : '—'}
           </p>
         </div>
 
@@ -183,7 +186,7 @@ export function ReportsView({
               روند میانگین ارزش سبد خرید (AOV)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-              میانگین کل دوره: {formatCurrency(kpi.avgOrderValue, currency)}
+              میانگین کل دوره: {formatCurrency(kpi.avgOrderValue, currency, baseCurrency)}
             </p>
           </div>
           <div className="h-60 w-full min-w-0" dir="ltr">
@@ -202,7 +205,7 @@ export function ReportsView({
                   tickLine={false}
                   axisLine={false}
                   width={60}
-                  tickFormatter={(v) => `\u200F${formatCompactCurrency(Number(v), currency)}`}
+                  tickFormatter={(v) => `\u200F${formatCompactCurrency(Number(v), currency, baseCurrency)}`}
                 />
                 <Tooltip
                   content={({ active, payload }) => {
@@ -215,7 +218,7 @@ export function ReportsView({
                       >
                         <p className="font-semibold">{p.label}</p>
                         <p className="tabular-nums mt-0.5">
-                          میانگین سبد: {formatCurrency(p.avgOrderValue, currency)}
+                          میانگین سبد: {formatCurrency(p.avgOrderValue, currency, baseCurrency)}
                         </p>
                       </div>
                     );
@@ -275,7 +278,7 @@ export function ReportsView({
                         <p className="font-semibold">ساعت {p.label}:۰۰</p>
                         <p className="tabular-nums mt-0.5">{formatNumber(p.orders)} سفارش</p>
                         <p className="tabular-nums text-slate-300">
-                          {formatCurrency(p.revenue, currency)}
+                          {formatCurrency(p.revenue, currency, baseCurrency)}
                         </p>
                       </div>
                     );
@@ -316,7 +319,7 @@ export function ReportsView({
                       {item.name}
                     </span>
                     <span className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums shrink-0">
-                      {formatCompactCurrency(item.revenue, currency)}
+                      {formatCompactCurrency(item.revenue, currency, baseCurrency)}
                     </span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
@@ -382,7 +385,7 @@ export function ReportsView({
                     {formatJalaliShort(customer.lastOrderDate)}
                   </td>
                   <td className="py-3 px-4 text-left font-bold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                    {formatCurrency(customer.totalSpent, currency)}
+                    {formatCurrency(customer.totalSpent, currency, baseCurrency)}
                   </td>
                 </tr>
               ))}
@@ -423,16 +426,16 @@ export function ReportsView({
                     {formatNumber(day.orders)}
                   </td>
                   <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                    {formatCurrency(day.grossRevenue, currency)}
+                    {formatCurrency(day.grossRevenue, currency, baseCurrency)}
                   </td>
                   <td className="py-2.5 px-4 text-xs text-rose-700 dark:text-rose-400 tabular-nums whitespace-nowrap">
-                    {day.refunds > 0 ? formatCurrency(day.refunds, currency) : '—'}
+                    {day.refunds > 0 ? formatCurrency(day.refunds, currency, baseCurrency) : '—'}
                   </td>
                   <td className="py-2.5 px-4 text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                    {formatCurrency(day.revenue, currency)}
+                    {formatCurrency(day.revenue, currency, baseCurrency)}
                   </td>
                   <td className="py-2.5 px-4 text-left text-xs text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                    {day.avgOrderValue > 0 ? formatCurrency(day.avgOrderValue, currency) : '—'}
+                    {day.avgOrderValue > 0 ? formatCurrency(day.avgOrderValue, currency, baseCurrency) : '—'}
                   </td>
                 </tr>
               ))}

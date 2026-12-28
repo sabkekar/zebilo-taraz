@@ -8,9 +8,11 @@ import type {
   Order,
   OrderStatus,
   Product,
+  StoreCurrencyCode,
   TopCustomerStat,
   TopProductStat,
 } from '../types';
+import { convertCurrencyAmount, currencyCodeToUnit } from './currency';
 
 export const STATUS_LABELS: Record<OrderStatus, string> = {
   completed: 'تکمیل شده',
@@ -68,16 +70,24 @@ export function formatNumber(value: number): string {
   return new Intl.NumberFormat('fa-IR').format(safe);
 }
 
-export function formatCurrency(amountInToman: number, unit: CurrencyUnit = 'toman'): string {
-  const safe = Number.isFinite(amountInToman) ? amountInToman : 0;
-  const converted = unit === 'rial' ? safe * 10 : safe;
+export function formatCurrency(
+  amountInBase: number,
+  unit: CurrencyUnit = 'toman',
+  baseCurrency: StoreCurrencyCode = 'IRT',
+): string {
+  const safe = Number.isFinite(amountInBase) ? amountInBase : 0;
+  const converted = convertCurrencyAmount(safe, currencyCodeToUnit(baseCurrency), unit);
   const unitLabel = unit === 'rial' ? 'ریال' : 'تومان';
   return `${formatNumber(converted)} ${unitLabel}`;
 }
 
-export function formatCompactCurrency(amountInToman: number, unit: CurrencyUnit = 'toman'): string {
-  const safe = Number.isFinite(amountInToman) ? amountInToman : 0;
-  const converted = unit === 'rial' ? safe * 10 : safe;
+export function formatCompactCurrency(
+  amountInBase: number,
+  unit: CurrencyUnit = 'toman',
+  baseCurrency: StoreCurrencyCode = 'IRT',
+): string {
+  const safe = Number.isFinite(amountInBase) ? amountInBase : 0;
+  const converted = convertCurrencyAmount(safe, currencyCodeToUnit(baseCurrency), unit);
   const abs = Math.abs(converted);
   const sign = converted < 0 ? '-' : '';
   if (abs >= 1_000_000_000) {
@@ -539,8 +549,12 @@ function escapeCsvCell(value: string | number): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-export function generateOrdersCsv(orders: Order[], unit: CurrencyUnit = 'toman'): string {
-  const multiplier = unit === 'rial' ? 10 : 1;
+export function generateOrdersCsv(
+  orders: Order[],
+  unit: CurrencyUnit = 'toman',
+  baseCurrency: StoreCurrencyCode = 'IRT',
+): string {
+  const fromUnit = currencyCodeToUnit(baseCurrency);
   const unitName = unit === 'rial' ? 'ریال' : 'تومان';
   const headers = [
     'شماره سفارش',
@@ -563,9 +577,9 @@ export function generateOrdersCsv(orders: Order[], unit: CurrencyUnit = 'toman')
     order.customerPhone,
     order.city,
     STATUS_LABELS[order.status],
-    Math.round(order.total * multiplier),
-    Math.round(order.discountTotal * multiplier),
-    Math.round(order.shippingTotal * multiplier),
+    Math.round(convertCurrencyAmount(order.total, fromUnit, unit)),
+    Math.round(convertCurrencyAmount(order.discountTotal, fromUnit, unit)),
+    Math.round(convertCurrencyAmount(order.shippingTotal, fromUnit, unit)),
     order.paymentMethodTitle,
     order.items.reduce((sum, i) => sum + i.quantity, 0),
   ]);
@@ -581,8 +595,9 @@ export function generateOrdersCsv(orders: Order[], unit: CurrencyUnit = 'toman')
 export function generateDailyReportCsv(
   series: DailySalesPoint[],
   unit: CurrencyUnit = 'toman',
+  baseCurrency: StoreCurrencyCode = 'IRT',
 ): string {
-  const multiplier = unit === 'rial' ? 10 : 1;
+  const fromUnit = currencyCodeToUnit(baseCurrency);
   const unitName = unit === 'rial' ? 'ریال' : 'تومان';
   const headers = [
     'تاریخ میلادی',
@@ -598,10 +613,10 @@ export function generateDailyReportCsv(
     day.dateKey,
     day.label,
     day.orders,
-    Math.round(day.revenue * multiplier),
-    Math.round(day.grossRevenue * multiplier),
-    Math.round(day.avgOrderValue * multiplier),
-    Math.round(day.refunds * multiplier),
+    Math.round(convertCurrencyAmount(day.revenue, fromUnit, unit)),
+    Math.round(convertCurrencyAmount(day.grossRevenue, fromUnit, unit)),
+    Math.round(convertCurrencyAmount(day.avgOrderValue, fromUnit, unit)),
+    Math.round(convertCurrencyAmount(day.refunds, fromUnit, unit)),
   ]);
 
   const lines = [
