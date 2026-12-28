@@ -1,0 +1,32 @@
+name: Build Taraz WordPress Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-wp-plugin:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies and package WordPress plugin ZIP
+        run: |
+          if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
+          npm run build:wp-plugin
+          test -s dist-wp/taraz-wc-manager.zip
+
+      - name: Upload Taraz WordPress Plugin ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: taraz-wc-manager-wp-plugin
+          path: dist-wp/taraz-wc-manager.zip

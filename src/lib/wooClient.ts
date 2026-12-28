@@ -23,8 +23,29 @@ const ALLOWED_ORDER_STATUSES = new Set<OrderStatus>([
   'failed',
 ]);
 
+export interface TarazWpConfig {
+  restUrl: string;
+  nonce: string;
+  siteUrl: string;
+  storeName: string;
+  currency?: string;
+  version?: string;
+}
+
 interface CapacitorGlobal {
   isNativePlatform?: () => boolean;
+}
+
+export function getWpPluginConfig(): TarazWpConfig | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { TARAZ_WP_CONFIG?: TarazWpConfig };
+  const cfg = win.TARAZ_WP_CONFIG;
+  if (!cfg || !cfg.restUrl || !cfg.nonce) return null;
+  return cfg;
+}
+
+export function isWpPluginMode(): boolean {
+  return getWpPluginConfig() !== null;
 }
 
 export function isNativeCapacitorApp(): boolean {
@@ -232,7 +253,46 @@ async function callProxyJson<T>(path: string, body: Record<string, unknown>): Pr
   return data;
 }
 
+async function wpPluginRequest<T>(
+  endpointPath: string,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, unknown> } = {},
+): Promise<T> {
+  const cfg = getWpPluginConfig();
+  if (!cfg) {
+    throw new Error('پیکربندی افزونه وردپرس یافت نشد.');
+  }
+  const base = cfg.restUrl.replace(/\/+$/, '');
+  const url = `${base}/${endpointPath.replace(/^\/+/, '')}`;
+  const response = await fetch(url, {
+    method: options.method ?? 'GET',
+    credentials: 'same-origin',
+    headers: {
+      'X-WP-Nonce': cfg.nonce,
+      Accept: 'application/json',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = (await parseJsonSafely(response, 'افزونه وردپرس')) as T & {
+    ok?: boolean;
+    error?: string;
+    message?: string;
+  };
+  if (!response.ok || (data && data.ok === false)) {
+    throw new Error(data.error || data.message || `خطا در ارتباط با وردپرس (کد ${response.status}).`);
+  }
+  return data;
+}
+
 export async function fetchServerEnvStatus(): Promise<WooEnvStatus> {
+  const wpCfg = getWpPluginConfig();
+  if (wpCfg) {
+    return {
+      configured: true,
+      siteUrl: wpCfg.siteUrl,
+      storeName: wpCfg.storeName,
+    };
+  }
   if (isNativeCapacitorApp()) {
     return { configured: false };
   }
@@ -253,6 +313,15 @@ export async function fetchServerEnvStatus(): Promise<WooEnvStatus> {
 export async function wooTestConnection(
   credentials: WooCredentials,
 ): Promise<{ ok: boolean; message: string; siteUrl: string }> {
+  const wpCfg = getWpPluginConfig();
+  if (wpCfg) {
+    await wpPluginRequest('sync?per_page=1');
+    return {
+      ok: true,
+      siteUrl: wpCfg.siteUrl,
+      message: 'اتصال داخلی به هسته ووکامرس برقرار است.',
+    };
+  }
   if (isNativeCapacitorApp()) {
     const base = normalizeBaseUrl(credentials.siteUrl);
     await directWooRequest(credentials, 'orders', { query: { per_page: '1' } });
@@ -278,6 +347,9 @@ export async function wooSyncStore(credentials: WooCredentials): Promise<{
   orders: Order[];
   products: Product[];
 }> {
+  if (isWpPluginMode()) {
+    return wpPluginRequest('sync');
+  }
   if (isNativeCapacitorApp()) {
     const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
     const [ordersRaw, productsRaw] = await Promise.all([
@@ -341,6 +413,13 @@ export async function wooUpdateOrder(
   credentials: WooCredentials,
   payload: { orderId: number; status?: OrderStatus; note?: string; customerNote?: boolean },
 ): Promise<void> {
+  if (isWpPluginMode()) {
+    await wpPluginRequest('orders/update', {
+      method: 'POST',
+      body: { ...payload },
+    });
+    return;
+  }
   if (isNativeCapacitorApp()) {
     if (payload.status) {
       await directWooRequest(credentials, `orders/${payload.orderId}`, {
@@ -373,6 +452,13 @@ export async function wooUpdateProduct(
   credentials: WooCredentials,
   payload: { productId: number; stockQuantity: number; price?: number },
 ): Promise<void> {
+  if (isWpPluginMode()) {
+    await wpPluginRequest('products/update', {
+      method: 'POST',
+      body: { ...payload },
+    });
+    return;
+  }
   if (isNativeCapacitorApp()) {
     const body: Record<string, unknown> = {
       manage_stock: true,

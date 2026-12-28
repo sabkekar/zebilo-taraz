@@ -36,6 +36,7 @@ import {
   playOrderAlertChime,
   requestIgnoreBatteryOptimizations,
 } from '../lib/backgroundMonitor';
+import { isWpPluginMode } from '../lib/wooClient';
 
 interface SettingsViewProps {
   connection: StoreConnection;
@@ -93,7 +94,8 @@ export function SettingsView({
     isIgnoringBatteryOptimizations(),
   );
 
-  const isServerManaged = Boolean(connection.useServerEnv);
+  const isWpPlugin = isWpPluginMode();
+  const isServerManaged = Boolean(connection.useServerEnv) || isWpPlugin;
   const shouldRenderForm = !isServerManaged && (connection.mode !== 'live' || showConnectionForm);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -220,11 +222,13 @@ export function SettingsView({
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            {isServerManaged
-              ? `اتصال خودکار از طریق Secrets سرور برقرار است (${connection.siteUrl})${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
-              : connection.lastSyncedAt
-                ? `آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}`
-                : 'برای دریافت سفارش‌های واقعی سایت، اطلاعات REST API ووکامرس را وارد کنید.'}
+            {isWpPlugin
+              ? `متصل مستقیم به هسته ووکامرس در پیشخوان وردپرس (${connection.siteUrl})${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
+              : isServerManaged
+                ? `اتصال خودکار از طریق Secrets سرور برقرار است (${connection.siteUrl})${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
+                : connection.lastSyncedAt
+                  ? `آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}`
+                  : 'برای دریافت سفارش‌های واقعی سایت، اطلاعات REST API ووکامرس را وارد کنید.'}
           </p>
         </div>
 
@@ -377,7 +381,8 @@ export function SettingsView({
       </form>
       )}
 
-      {/* Push Notifications & Zebilo-Push Integration */}
+      {/* Push Notifications & Zebilo-Push Integration (hidden inside wp-admin plugin) */}
+      {!isWpPlugin && (
       <section className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
         <div className="space-y-1">
           <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -487,6 +492,7 @@ export function SettingsView({
           </div>
         )}
       </section>
+      )}
 
       {/* Background Keep-Alive & Battery Optimization */}
       <section className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
@@ -696,6 +702,7 @@ export function SettingsView({
           </div>
         </div>
 
+        {!isWpPlugin && (
         <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 flex flex-col justify-between">
           <div className="space-y-1.5">
             <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -734,6 +741,7 @@ export function SettingsView({
             </p>
           )}
         </div>
+        )}
       </section>
 
       {showIOSGuide && (
