@@ -1,0 +1,341 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  TarazApiError,
+  createOrderIssue,
+  fetchOrderDetail,
+  fetchOrderIssues,
+  fetchOrderOpsBoard,
+  fetchOrderOpsHistory,
+  fetchTasksList,
+  isIdempotencyConflictError,
+  isRequestInProgressError,
+  isVersionConflictError,
+  updateOrderIssue,
+  updateOrderOps,
+} from '../lib/tarazClient';
+import { setAuthSessionToken } from '../lib/wooClient';
+import type {
+  OrderIssue,
+  OrderOps,
+  OrderOpsBoard,
+  OrderOpsHistory,
+  OrderOpsSla,
+  StoreConnection,
+} from '../types';
+
+const mockConnection: StoreConnection = {
+  mode: 'live',
+  authMode: 'wp-session',
+  siteUrl: 'https://zebilo.ir',
+  consumerKey: '',
+  consumerSecret: '',
+  storeName: 'زبیلو',
+  storeCurrencyCode: 'IRT',
+  usesWpPlugin: true,
+  pushSecret: '',
+  rememberOnDevice: false,
+  lastSyncedAt: null,
+};
+
+const sampleSla: OrderOpsSla = {
+  stageEnteredAt: '2026-12-28T10:00:00+00:00',
+  stageElapsedMinutes: 20,
+  alertLevel: 'warning',
+  alertThresholds: { warning: 15, overdue: 30 },
+};
+
+const sampleOps: OrderOps = {
+  ...sampleSla,
+  orderId: 501,
+  persisted: true,
+  opStatus: 'reviewing',
+  fulfillmentType: 'delivery',
+  assigneeUserId: 2,
+  assigneeName: 'مدیر داخلی',
+  prepMinutes: null,
+  deliveryMinutes: null,
+  cancelReason: '',
+  stockShortage: false,
+  priceChanged: false,
+  notes: '',
+  opStartedAt: '2026-12-28T10:00:00+00:00',
+  opReadyAt: null,
+  opOutForDeliveryAt: null,
+  opDeliveredAt: null,
+  opCancelledAt: null,
+  statusChangedAt: '2026-12-28T10:00:00+00:00',
+  version: 2,
+  updatedBy: 2,
+  updatedByName: 'مدیر داخلی',
+  updatedAt: '2026-12-28T10:00:00+00:00',
+  openIssueCount: 0,
+  linkedTaskCount: 1,
+  linkedOpenTaskCount: 1,
+};
+
+const sampleIssue: OrderIssue = {
+  id: 17,
+  orderId: 501,
+  issueType: 'stock_shortage',
+  severity: 'high',
+  description: 'یک قلم کالا ناموجود است',
+  status: 'open',
+  resolutionNote: '',
+  createdBy: 2,
+  createdByName: 'مدیر داخلی',
+  resolvedBy: null,
+  resolvedByName: null,
+  resolvedAt: null,
+  version: 1,
+  createdAt: '2026-12-28T10:05:00+00:00',
+  updatedAt: '2026-12-28T10:05:00+00:00',
+};
+
+interface RecordedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown> | null;
+}
+
+function withMockFetch(
+  handler: (call: RecordedCall) => Response,
+  fn: (calls: RecordedCall[]) => Promise<void>,
+): Promise<void> {
+  const originalFetch = globalThis.fetch;
+  const calls: RecordedCall[] = [];
+  setAuthSessionToken('tzweb_test_token_1234567890');
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+    const body =
+      typeof init?.body === 'string' && init.body.trim()
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : null;
+    const call: RecordedCall = {
+      url,
+      method: (init?.method ?? 'GET').toUpperCase(),
+      headers: rawHeaders,
+      body,
+    };
+    calls.push(call);
+    return handler(call);
+  }) as typeof fetch;
+
+  return fn(calls).finally(() => {
+    globalThis.fetch = originalFetch;
+    setAuthSessionToken(null);
+  });
+}
+
+test('tarazClient calls all 7 order-ops endpoints and tasks linked_order_id filter accurately', async () => {
+  await withMockFetch(
+    (call) => {
+      if (call.url.startsWith('/api/taraz/orders/501')) {
+        return new Response(JSON.stringify({ ok: true, order: { id: 501 }, ops: sampleOps }), { status: 200 });
+      }
+      if (call.url.startsWith('/api/taraz/order-ops/board')) {
+        const board: OrderOpsBoard = {
+          ok: true,
+          storeTimezone: 'Asia/Tehran',
+          serverTime: '2026-12-28T10:20:00+00:00',
+          window: { days: 14, dateFrom: null, dateTo: null },
+          columns: {
+            new: 0,
+            reviewing: 1,
+            preparing: 0,
+            ready: 0,
+            out_for_delivery: 0,
+            delivered: 0,
+            cancelled: 0,
+          },
+          total: 1,
+          items: [],
+        };
+        return new Response(JSON.stringify(board), { status: 200 });
+      }
+      if (call.url === '/api/taraz/order-ops/501' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({ ok: true, storageEngineMode: 'transactional', auditWarning: false, ops: sampleOps }),
+          { status: 200 },
+        );
+      }
+      if (call.url === '/api/taraz/order-ops/501/history') {
+        const hist: OrderOpsHistory = { ok: true, orderId: 501, history: [] };
+        return new Response(JSON.stringify(hist), { status: 200 });
+      }
+      if (call.url.startsWith('/api/taraz/order-ops/501/issues') && call.method === 'GET') {
+        return new Response(JSON.stringify({ ok: true, orderId: 501, issues: [sampleIssue] }), { status: 200 });
+      }
+      if (call.url === '/api/taraz/order-ops/501/issues' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            storageEngineMode: 'transactional',
+            issue: sampleIssue,
+            flags: { stockShortage: true, priceChanged: false },
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url === '/api/taraz/order-ops/issues/17' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            storageEngineMode: 'transactional',
+            issue: { ...sampleIssue, status: 'resolved', version: 2 },
+            flags: { stockShortage: false, priceChanged: false },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          storeTimezone: 'Asia/Tehran',
+          storeToday: '2026-12-28',
+          storeTomorrow: '2026-12-29',
+          tasks: [],
+          counts: { active: 0, today: 0, todayDone: 0, overdue: 0, todo: 0, inProgress: 0, done: 0, cancelled: 0, deleted: 0 },
+          pagination: { page: 1, perPage: 50, total: 0, totalPages: 1, hasMore: false },
+        }),
+        { status: 200 },
+      );
+    },
+    async (calls) => {
+      const detail = await fetchOrderDetail(mockConnection, 501);
+      assert.equal(detail.ops.orderId, 501);
+
+      const board = await fetchOrderOpsBoard(mockConnection, {
+        days: 7,
+        fulfillmentType: 'delivery',
+        hasOpenIssue: true,
+        search: 'احمد',
+      });
+      assert.equal(board.columns.reviewing, 1);
+
+      await updateOrderOps(
+        mockConnection,
+        501,
+        { expectedVersion: 2, opStatus: 'preparing' },
+        'ops_custom_key_1234',
+      );
+      await fetchOrderOpsHistory(mockConnection, 501);
+      await fetchOrderIssues(mockConnection, 501, 'open');
+      await createOrderIssue(
+        mockConnection,
+        501,
+        { issueType: 'stock_shortage', severity: 'high', description: 'کسری موجودی' },
+        'iss_custom_key_1234',
+      );
+      await updateOrderIssue(
+        mockConnection,
+        17,
+        { expectedVersion: 1, status: 'resolved', resolutionNote: 'تأمین شد' },
+        'issu_custom_key_1234',
+      );
+      await fetchTasksList(mockConnection, { linkedOrderId: 501 });
+
+      assert.equal(calls[0].url, '/api/taraz/orders/501');
+      assert.equal(calls[0].method, 'GET');
+      assert.ok(calls[1].url.includes('days=7'));
+      assert.ok(calls[1].url.includes('fulfillment_type=delivery'));
+      assert.ok(calls[1].url.includes('has_open_issue=1'));
+      assert.equal(calls[2].headers['X-Idempotency-Key'], 'ops_custom_key_1234');
+      assert.equal(calls[2].body?.expectedVersion, 2);
+      assert.equal(calls[4].url, '/api/taraz/order-ops/501/issues?status=open');
+      assert.equal(calls[5].headers['X-Idempotency-Key'], 'iss_custom_key_1234');
+      assert.equal(calls[6].headers['X-Idempotency-Key'], 'issu_custom_key_1234');
+      assert.equal(calls[6].body?.expectedVersion, 1);
+      assert.ok(calls[7].url.includes('linked_order_id=501'));
+    },
+  );
+});
+
+test('tarazClient parses 400, 403, 404, and all 409 conflict variants into TarazApiError', async () => {
+  const cases = [
+    { status: 400, body: { ok: false, error: 'ورودی نامعتبر' }, retryAfter: null },
+    { status: 403, body: { ok: false, error: 'عدم دسترسی' }, retryAfter: null },
+    { status: 404, body: { ok: false, error: 'سفارش یافت نشد' }, retryAfter: null },
+    {
+      status: 409,
+      body: { ok: false, code: 'version_conflict', error: 'تعارض نسخه', currentOps: sampleOps },
+      retryAfter: null,
+    },
+    {
+      status: 409,
+      body: { ok: false, code: 'version_conflict', error: 'تعارض نسخه مشکل', currentIssue: sampleIssue },
+      retryAfter: null,
+    },
+    {
+      status: 409,
+      body: { ok: false, code: 'request_in_progress', error: 'در حال پردازش' },
+      retryAfter: '2',
+    },
+    {
+      status: 409,
+      body: { ok: false, code: 'idempotency_key_conflict', error: 'تداخل کلید یکتایی' },
+      retryAfter: null,
+    },
+  ];
+
+  let idx = 0;
+  await withMockFetch(
+    () => {
+      const c = cases[idx++];
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (c.retryAfter) headers['Retry-After'] = c.retryAfter;
+      return new Response(JSON.stringify(c.body), { status: c.status, headers });
+    },
+    async () => {
+      await assert.rejects(() => updateOrderOps(mockConnection, 501, { opStatus: 'ready' }), (err: unknown) => {
+        assert.ok(err instanceof TarazApiError);
+        assert.equal(err.status, 400);
+        return true;
+      });
+      await assert.rejects(() => fetchOrderDetail(mockConnection, 501), (err: unknown) => {
+        assert.ok(err instanceof TarazApiError);
+        assert.equal(err.status, 403);
+        return true;
+      });
+      await assert.rejects(() => fetchOrderDetail(mockConnection, 501), (err: unknown) => {
+        assert.ok(err instanceof TarazApiError);
+        assert.equal(err.status, 404);
+        return true;
+      });
+      await assert.rejects(() => updateOrderOps(mockConnection, 501, { expectedVersion: 1 }), (err: unknown) => {
+        assert.equal(isVersionConflictError(err), true);
+        assert.equal((err as TarazApiError).currentOps?.version, 2);
+        return true;
+      });
+      await assert.rejects(() => updateOrderIssue(mockConnection, 17, { expectedVersion: 0 }), (err: unknown) => {
+        assert.equal(isVersionConflictError(err), true);
+        assert.equal((err as TarazApiError).currentIssue?.id, 17);
+        return true;
+      });
+      await assert.rejects(() => updateOrderOps(mockConnection, 501, { opStatus: 'ready' }), (err: unknown) => {
+        assert.equal(isRequestInProgressError(err), true);
+        assert.equal((err as TarazApiError).retryAfter, 2);
+        return true;
+      });
+      await assert.rejects(() => updateOrderOps(mockConnection, 501, { opStatus: 'ready' }), (err: unknown) => {
+        assert.equal(isIdempotencyConflictError(err), true);
+        return true;
+      });
+    },
+  );
+});
+
+test('tarazClient validates positive integer IDs locally with status 400', async () => {
+  await assert.rejects(() => fetchOrderDetail(mockConnection, 0), (err: unknown) => {
+    assert.ok(err instanceof TarazApiError);
+    assert.equal(err.status, 400);
+    return true;
+  });
+  await assert.rejects(() => updateOrderIssue(mockConnection, -3, {}), (err: unknown) => {
+    assert.ok(err instanceof TarazApiError);
+    assert.equal(err.status, 400);
+    return true;
+  });
+});

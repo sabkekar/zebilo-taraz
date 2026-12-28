@@ -246,3 +246,136 @@ export interface HourlySalesPoint {
   orders: number;
   revenue: number;
 }
+
+// --- Stage 2.2: Order Operations, SLA & Issues ---
+
+export type OrderOpStatus =
+  | 'new'
+  | 'reviewing'
+  | 'preparing'
+  | 'ready'
+  | 'out_for_delivery'
+  | 'delivered'
+  | 'cancelled';
+
+export type OrderFulfillmentType = 'delivery' | 'pickup';
+
+export type OrderOpsAlertLevel = 'none' | 'warning' | 'overdue';
+
+export type StorageEngineMode = 'transactional' | 'non_transactional';
+
+export interface OrderOpsSlaThresholds {
+  warning: number;
+  overdue: number;
+}
+
+export interface OrderOpsSla {
+  stageEnteredAt: string | null;
+  stageElapsedMinutes: number;
+  alertLevel: OrderOpsAlertLevel;
+  alertThresholds: OrderOpsSlaThresholds | null;
+}
+
+export interface OrderOps extends OrderOpsSla {
+  orderId: number;
+  persisted: boolean;
+  opStatus: OrderOpStatus;
+  fulfillmentType: OrderFulfillmentType;
+  assigneeUserId: number | null;
+  assigneeName: string | null;
+  prepMinutes: number | null;
+  deliveryMinutes: number | null;
+  cancelReason: string;
+  stockShortage: boolean;
+  priceChanged: boolean;
+  notes: string;
+  opStartedAt: string | null;
+  opReadyAt: string | null;
+  opOutForDeliveryAt: string | null;
+  opDeliveredAt: string | null;
+  opCancelledAt: string | null;
+  statusChangedAt: string | null;
+  version: number;
+  updatedBy: number;
+  updatedByName: string | null;
+  updatedAt: string | null;
+  openIssueCount: number;
+  linkedTaskCount: number;
+  linkedOpenTaskCount: number;
+}
+
+export type OrderIssueType =
+  | 'stock_shortage'
+  | 'price_change'
+  | 'customer_unreachable'
+  | 'address_error'
+  | 'delivery_delay'
+  | 'payment_issue'
+  | 'damaged_item'
+  | 'other';
+
+export type OrderIssueSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export type OrderIssueStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
+
+export interface OrderIssue {
+  id: number;
+  orderId: number;
+  issueType: OrderIssueType;
+  severity: OrderIssueSeverity;
+  description: string;
+  status: OrderIssueStatus;
+  resolutionNote: string;
+  createdBy: number;
+  createdByName: string;
+  resolvedBy: number | null;
+  resolvedByName: string | null;
+  resolvedAt: string | null;
+  version: number;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface OrderIssueFlags {
+  stockShortage: boolean;
+  priceChanged: boolean;
+}
+
+export interface OrderOpsHistoryEntry {
+  id: number;
+  eventType: string;
+  severity: 'info' | 'warning' | 'error' | string;
+  actorId: number;
+  actorName: string;
+  message: string;
+  context: Record<string, unknown> | null;
+  createdAt: string | null;
+}
+
+export interface OrderOpsHistory {
+  ok: boolean;
+  orderId: number;
+  history: OrderOpsHistoryEntry[];
+}
+
+export interface OrderOpsBoardWindow {
+  days: number;
+  dateFrom: string | null;
+  dateTo: string | null;
+}
+
+export interface OrderOpsBoardItem {
+  order: Order;
+  ops: OrderOps;
+}
+
+export interface OrderOpsBoard {
+  ok: boolean;
+  storeTimezone: string;
+  serverTime: string;
+  window: OrderOpsBoardWindow;
+  columns: Record<OrderOpStatus, number>;
+  total: number;
+  items: OrderOpsBoardItem[];
+}
+

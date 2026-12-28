@@ -5,6 +5,12 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import {
+  buildTarazUpstreamHeaders,
+  extractTarazIdempotencyKey,
+  matchTarazProxyRoute,
+  parseTarazUpstreamBody,
+} from './src/utils/tarazProxy';
 
 dotenv.config();
 
@@ -1186,8 +1192,7 @@ async function startServer() {
     }
   });
 
-  // Authenticated proxy for Taraz WordPress Plugin v1.2+ management APIs (tasks, etc.).
-  const ALLOWED_TARAZ_PROXY_PREFIXES = ['/tasks'];
+  // Authenticated proxy for Taraz WordPress Plugin v1.2+ management APIs (tasks, order-ops, read-only GET /orders/{id}).
   app.all(/^\/api\/taraz(\/.*)$/, async (req, res) => {
     try {
       const session = getAuthenticatedSession(req);
@@ -1198,55 +1203,53 @@ async function startServer() {
       if (!session.usesWpPlugin || !session.wpPluginToken) {
         res.status(503).json({
           ok: false,
-          error: 'افزونه تراز نسخه ۱.۲ یا بالاتر روی وردپرس فعال نیست. برای ذخیره وظایف در دیتابیس مرکزی، فایل zip افزونه را روی وردپرس نصب کنید.',
+          error: 'افزونه تراز نسخه ۱.۳ یا بالاتر روی وردپرس فعال نیست. برای استفاده از عملیات سفارش‌ها و وظایف در دیتابیس مرکزی، فایل zip افزونه را روی وردپرس نصب کنید.',
         });
         return;
       }
-      const subPath = req.params[0] || '';
-      if (!ALLOWED_TARAZ_PROXY_PREFIXES.some((prefix) => subPath === prefix || subPath.startsWith(`${prefix}/`))) {
-        res.status(403).json({ ok: false, error: 'مسیر درخواستی مجاز نیست.' });
+
+      const rawSubPath = req.params[0] || '';
+      const rawQuery = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
+      const routeMatch = matchTarazProxyRoute(req.method, rawSubPath);
+      if (!routeMatch.allowed) {
+        res.status(403).json({ ok: false, error: 'مسیر یا متد درخواستی مجاز نیست.' });
         return;
       }
 
       const baseUrl = await validateAndNormalizeStoreUrl(session.siteUrl, true);
       const targetUrl = new URL(baseUrl.toString());
-      targetUrl.pathname = `${targetUrl.pathname.replace(/\/+$/, '')}/wp-json/taraz/v1${subPath}`;
-      for (const [k, v] of Object.entries(req.query)) {
-        if (typeof v === 'string') {
-          targetUrl.searchParams.set(k, v);
-        }
+      targetUrl.pathname = `${targetUrl.pathname.replace(/\/+$/, '')}/wp-json/taraz/v1${routeMatch.subPath}`;
+      if (rawQuery) {
+        const incomingParams = new URLSearchParams(rawQuery);
+        incomingParams.forEach((value, key) => {
+          targetUrl.searchParams.set(key, value);
+        });
       }
 
-      const method = req.method.toUpperCase() === 'GET' ? 'GET' : 'POST';
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${session.wpPluginToken}`,
-        Accept: 'application/json',
-        'User-Agent': 'Taraz-WooCommerce-Manager/1.2',
-      };
-      const idemKey = extractIdempotencyKey(req);
-      if (idemKey) {
-        headers['X-Idempotency-Key'] = idemKey;
-      }
-      let bodyStr: string | undefined;
-      if (method === 'POST') {
-        headers['Content-Type'] = 'application/json';
-        bodyStr = JSON.stringify(req.body ?? {});
-      }
+      const idemKey = extractTarazIdempotencyKey(req.headers['x-idempotency-key'], req.body);
+      const headers = buildTarazUpstreamHeaders({
+        bearerToken: session.wpPluginToken,
+        method: routeMatch.method,
+        idempotencyKey: idemKey || undefined,
+      });
+
+      const bodyStr = routeMatch.method === 'POST' ? JSON.stringify(req.body ?? {}) : undefined;
 
       const upstream = await fetch(targetUrl.toString(), {
-        method,
+        method: routeMatch.method,
         redirect: 'error',
         headers,
         body: bodyStr,
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
-      const text = await upstream.text();
-      res.status(upstream.status);
-      try {
-        res.json(JSON.parse(text));
-      } catch {
-        res.json({ ok: false, error: `پاسخ نامعتبر از افزونه وردپرس (کد ${upstream.status}).` });
+
+      const retryAfter = upstream.headers.get('retry-after');
+      if (retryAfter) {
+        res.setHeader('Retry-After', retryAfter);
       }
+
+      const text = await upstream.text();
+      res.status(upstream.status).json(parseTarazUpstreamBody(upstream.status, text));
     } catch (err) {
       const message = err instanceof Error ? err.message : 'خطا در ارتباط با افزونه تراز.';
       res.status(getHttpStatus(err)).json({ ok: false, error: message });
