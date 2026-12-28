@@ -597,7 +597,7 @@ function taraz_audit_log( $event_type, $message, $options = array() ) {
 	$actor_id    = isset( $options['actor_user_id'] ) ? absint( $options['actor_user_id'] ) : get_current_user_id();
 	$context     = isset( $options['context'] ) ? wp_json_encode( $options['context'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) : null;
 
-	$wpdb->insert(
+	$inserted = $wpdb->insert(
 		$table,
 		array(
 			'event_type'    => substr( sanitize_key( $event_type ), 0, 64 ),
@@ -611,6 +611,7 @@ function taraz_audit_log( $event_type, $message, $options = array() ) {
 		),
 		array( '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s' )
 	);
+	return $inserted !== false;
 }
 
 /**
@@ -841,6 +842,290 @@ function taraz_idempotency_save( $request_key, $endpoint, $response_data, $user_
 }
 
 /**
+ * Check whether all given Taraz table suffixes exist and use InnoDB.
+ */
+function taraz_db_are_tables_innodb( array $suffixes ) {
+	static $cached_engines = null;
+	if ( $cached_engines === null ) {
+		$cached_engines = taraz_db_get_table_engines();
+	}
+	$tables = isset( $cached_engines['tables'] ) && is_array( $cached_engines['tables'] ) ? $cached_engines['tables'] : array();
+	foreach ( $suffixes as $suffix ) {
+		if ( empty( $tables[ $suffix ]['exists'] ) || strtoupper( (string) ( $tables[ $suffix ]['engine'] ?? '' ) ) !== 'INNODB' ) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Recursively canonicalize payloads for deterministic Idempotency request_hash.
+ */
+function taraz_idempotency_canonicalize( $value ) {
+	if ( is_array( $value ) ) {
+		$is_list = array_keys( $value ) === range( 0, count( $value ) - 1 );
+		if ( $is_list ) {
+			return array_map( 'taraz_idempotency_canonicalize', $value );
+		}
+		ksort( $value );
+		$out = array();
+		foreach ( $value as $k => $v ) {
+			if ( $k === 'clientRequestId' ) {
+				continue;
+			}
+			$out[ (string) $k ] = taraz_idempotency_canonicalize( $v );
+		}
+		return $out;
+	}
+	if ( is_string( $value ) ) {
+		return trim( $value );
+	}
+	if ( is_bool( $value ) || is_int( $value ) || is_float( $value ) || $value === null ) {
+		return $value;
+	}
+	return (string) $value;
+}
+
+function taraz_idempotency_hash( $endpoint, $payload ) {
+	$canonical = array(
+		'endpoint' => (string) $endpoint,
+		'payload'  => taraz_idempotency_canonicalize( is_array( $payload ) ? $payload : array() ),
+	);
+	return hash( 'sha256', (string) wp_json_encode( $canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
+}
+
+/**
+ * Atomically acquire an Idempotency lock (INSERT IGNORE + conditional reclaim with request_hash in WHERE).
+ *
+ * Returns one of:
+ * - array( 'state' => 'acquired', 'reclaimed' => bool )
+ * - array( 'state' => 'replay', 'httpStatus' => int, 'response' => array )
+ * - array( 'state' => 'in_progress', 'status' => 409, 'code' => 'request_in_progress', 'retryAfter' => 2, 'error' => string )
+ * - array( 'state' => 'conflict', 'status' => 409, 'code' => 'idempotency_key_conflict', 'error' => string )
+ */
+function taraz_idempotency_acquire( $request_key, $endpoint, $user_id, $request_hash, $stale_seconds = 60 ) {
+	global $wpdb;
+	if ( $request_key === '' ) {
+		return array( 'state' => 'bypass' );
+	}
+
+	$table        = taraz_table( 'idempotency' );
+	$clean_ep     = substr( sanitize_text_field( (string) $endpoint ), 0, 120 );
+	$uid          = absint( $user_id );
+	$now_utc      = gmdate( 'Y-m-d H:i:s' );
+	$stale_cutoff = gmdate( 'Y-m-d H:i:s', time() - max( 10, (int) $stale_seconds ) );
+
+	// Step 1: Atomic initial reservation.
+	$inserted = $wpdb->query(
+		$wpdb->prepare(
+			"INSERT IGNORE INTO {$table} (request_key, endpoint, user_id, status, request_hash, http_status, response_json, created_at, updated_at) VALUES (%s, %s, %d, 'in_progress', %s, 0, NULL, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$request_key,
+			$clean_ep,
+			$uid,
+			$request_hash,
+			$now_utc,
+			$now_utc
+		)
+	);
+	if ( $inserted && $wpdb->rows_affected > 0 ) {
+		return array(
+			'state'     => 'acquired',
+			'reclaimed' => false,
+		);
+	}
+
+	// Step 2: Atomic reclaim strictly requiring matching request_hash inside UPDATE WHERE.
+	// Legacy NULL-hash rows NEVER match `request_hash = %s` and remain read-only.
+	$reclaimed = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$table}
+			 SET status = 'in_progress',
+			     response_json = NULL,
+			     http_status = 0,
+			     updated_at = %s
+			 WHERE request_key = %s
+			   AND endpoint = %s
+			   AND user_id = %d
+			   AND request_hash = %s
+			   AND (
+			     status = 'failed'
+			     OR (status = 'in_progress' AND updated_at < %s)
+			   )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$now_utc,
+			$request_key,
+			$clean_ep,
+			$uid,
+			$request_hash,
+			$stale_cutoff
+		)
+	);
+	if ( $reclaimed && $wpdb->rows_affected > 0 ) {
+		return array(
+			'state'     => 'acquired',
+			'reclaimed' => true,
+		);
+	}
+
+	// Step 3: Read-only inspection purely to choose the exact response code.
+	$row = $wpdb->get_row(
+		$wpdb->prepare(
+			"SELECT endpoint, user_id, status, request_hash, http_status, response_json, updated_at FROM {$table} WHERE request_key = %s LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$request_key
+		)
+	);
+	if ( ! $row ) {
+		return array(
+			'state'  => 'conflict',
+			'status' => 409,
+			'code'   => 'idempotency_key_conflict',
+			'error'  => 'کلید یکتایی درخواست در دسترس نیست. لطفاً دوباره تلاش کنید.',
+		);
+	}
+
+	// Scope mismatch (endpoint or user_id) -> always 409.
+	if ( (string) $row->endpoint !== $clean_ep || absint( $row->user_id ) !== $uid ) {
+		return array(
+			'state'  => 'conflict',
+			'status' => 409,
+			'code'   => 'idempotency_key_conflict',
+			'error'  => 'این کلید یکتایی قبلاً برای مسیر یا کاربر دیگری استفاده شده است.',
+		);
+	}
+
+	$row_status = (string) ( $row->status ?? 'completed' );
+	$row_hash   = $row->request_hash !== null ? (string) $row->request_hash : null;
+
+	// Legacy v1.1/v1.2 records (request_hash IS NULL): read-only replay if completed; never reclaimable.
+	if ( $row_hash === null ) {
+		if ( $row_status === 'completed' && ! empty( $row->response_json ) ) {
+			$decoded = json_decode( (string) $row->response_json, true );
+			if ( is_array( $decoded ) ) {
+				return array(
+					'state'      => 'replay',
+					'httpStatus' => (int) ( $row->http_status ?: 200 ),
+					'response'   => $decoded,
+					'legacy'     => true,
+				);
+			}
+		}
+		return array(
+			'state'  => 'conflict',
+			'status' => 409,
+			'code'   => 'idempotency_key_conflict',
+			'error'  => 'این کلید یکتایی متعلق به رکورد قدیمی است و قابل بازیابی نیست.',
+		);
+	}
+
+	// Uniform strict check across ALL statuses (completed, failed, in_progress).
+	if ( ! hash_equals( $row_hash, (string) $request_hash ) ) {
+		return array(
+			'state'  => 'conflict',
+			'status' => 409,
+			'code'   => 'idempotency_key_conflict',
+			'error'  => 'این کلید یکتایی قبلاً با بدنه درخواست متفاوتی ثبت شده است.',
+		);
+	}
+
+	if ( $row_status === 'completed' && ! empty( $row->response_json ) ) {
+		$decoded = json_decode( (string) $row->response_json, true );
+		if ( is_array( $decoded ) ) {
+			return array(
+				'state'      => 'replay',
+				'httpStatus' => (int) ( $row->http_status ?: 200 ),
+				'response'   => $decoded,
+			);
+		}
+	}
+
+	if ( $row_status === 'in_progress' ) {
+		return array(
+			'state'      => 'in_progress',
+			'status'     => 409,
+			'code'       => 'request_in_progress',
+			'retryAfter' => 2,
+			'error'      => 'این درخواست هم‌اکنون در حال پردازش است. چند لحظه دیگر تلاش کنید.',
+		);
+	}
+
+	return array(
+		'state'  => 'conflict',
+		'status' => 409,
+		'code'   => 'idempotency_key_conflict',
+		'error'  => 'تداخل در کلید یکتایی درخواست رخ داد. لطفاً با کلید جدید تلاش کنید.',
+	);
+}
+
+/**
+ * Mark an acquired Idempotency record as completed (intended to run INSIDE the InnoDB transaction).
+ */
+function taraz_idempotency_complete( $request_key, $endpoint, $user_id, $request_hash, $response_data, $http_status = 200 ) {
+	global $wpdb;
+	if ( $request_key === '' ) {
+		return true;
+	}
+	$table    = taraz_table( 'idempotency' );
+	$clean_ep = substr( sanitize_text_field( (string) $endpoint ), 0, 120 );
+	$uid      = absint( $user_id );
+	$json     = wp_json_encode( $response_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+	$updated  = $wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$table}
+			 SET status = 'completed',
+			     http_status = %d,
+			     response_json = %s,
+			     updated_at = %s
+			 WHERE request_key = %s
+			   AND endpoint = %s
+			   AND user_id = %d
+			   AND request_hash = %s
+			   AND status = 'in_progress'", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			(int) $http_status,
+			$json,
+			gmdate( 'Y-m-d H:i:s' ),
+			$request_key,
+			$clean_ep,
+			$uid,
+			$request_hash
+		)
+	);
+	$affected = (int) $wpdb->rows_affected;
+	return $updated !== false && $affected === 1;
+}
+
+/**
+ * Mark an acquired Idempotency record as failed so the same request_hash can safely retry.
+ */
+function taraz_idempotency_fail( $request_key, $endpoint, $user_id, $request_hash, $http_status = 400 ) {
+	global $wpdb;
+	if ( $request_key === '' ) {
+		return;
+	}
+	$table    = taraz_table( 'idempotency' );
+	$clean_ep = substr( sanitize_text_field( (string) $endpoint ), 0, 120 );
+	$uid      = absint( $user_id );
+	$wpdb->query(
+		$wpdb->prepare(
+			"UPDATE {$table}
+			 SET status = 'failed',
+			     http_status = %d,
+			     response_json = NULL,
+			     updated_at = %s
+			 WHERE request_key = %s
+			   AND endpoint = %s
+			   AND user_id = %d
+			   AND request_hash = %s
+			   AND status = 'in_progress'", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			(int) $http_status,
+			gmdate( 'Y-m-d H:i:s' ),
+			$request_key,
+			$clean_ep,
+			$uid,
+			$request_hash
+		)
+	);
+}
+
+/**
  * Export a safe JSON backup of all Taraz management tables (excluding session hashes/secrets).
  */
 function taraz_export_backup_data() {
@@ -852,6 +1137,7 @@ function taraz_export_backup_data() {
 		'expenses',
 		'misc_income',
 		'order_ops',
+		'order_issues',
 		'order_item_costs',
 		'goals',
 		'sync_runs',

@@ -538,6 +538,17 @@ function taraz_tasks_rest_list( WP_REST_Request $request ) {
 		$params[] = absint( $assignee_param );
 	}
 
+	$linked_order_param = trim( (string) $request->get_param( 'linked_order_id' ) );
+	if ( $linked_order_param !== '' && $linked_order_param !== 'all' ) {
+		$linked_oid = ctype_digit( $linked_order_param ) ? absint( $linked_order_param ) : 0;
+		if ( $linked_oid > 0 ) {
+			$where[]  = 'linked_order_id = %d';
+			$params[] = $linked_oid;
+		} else {
+			$where[] = '1 = 0';
+		}
+	}
+
 	if ( (string) $request->get_param( 'overdue' ) === '1' ) {
 		$where[]  = "task_date < %s AND status IN ('todo','in_progress')";
 		$params[] = $store_today;
@@ -683,6 +694,13 @@ function taraz_tasks_rest_create( WP_REST_Request $request ) {
 	$assignee_res = taraz_tasks_resolve_assignee( $request->get_param( 'assigneeUserId' ) );
 	if ( is_wp_error( $assignee_res ) ) {
 		return new WP_REST_Response( array( 'ok' => false, 'error' => $assignee_res->get_error_message() ), 400 );
+	}
+
+	if ( $linked_order_id > 0 && class_exists( 'WooCommerce' ) && function_exists( 'wc_get_order' ) ) {
+		$linked_order = wc_get_order( $linked_order_id );
+		if ( ! ( $linked_order instanceof WC_Order ) ) {
+			return new WP_REST_Response( array( 'ok' => false, 'error' => 'سفارش متصل‌شده در ووکامرس یافت نشد.' ), 400 );
+		}
 	}
 
 	$now_utc      = gmdate( 'Y-m-d H:i:s' );
@@ -878,8 +896,22 @@ function taraz_tasks_rest_update( WP_REST_Request $request ) {
 	}
 
 	if ( array_key_exists( 'linkedOrderId', $params ) ) {
-		$lid = $params['linkedOrderId'] ? absint( $params['linkedOrderId'] ) : null;
-		$updates['linked_order_id'] = $lid && $lid > 0 ? $lid : null;
+		$raw_lid = $params['linkedOrderId'];
+		$lid     = ( $raw_lid !== null && $raw_lid !== '' && $raw_lid !== 0 && $raw_lid !== '0' ) ? absint( $raw_lid ) : null;
+		if ( $lid === 0 ) {
+			$lid = null;
+		}
+		$prev_lid = ( $existing->linked_order_id !== null && absint( $existing->linked_order_id ) > 0 ) ? absint( $existing->linked_order_id ) : null;
+		if ( $lid !== null && $lid !== $prev_lid && class_exists( 'WooCommerce' ) && function_exists( 'wc_get_order' ) ) {
+			$linked_order = wc_get_order( $lid );
+			if ( ! ( $linked_order instanceof WC_Order ) ) {
+				return new WP_REST_Response( array( 'ok' => false, 'error' => 'سفارش متصل‌شده در ووکامرس یافت نشد.' ), 400 );
+			}
+		}
+		$updates['linked_order_id'] = $lid;
+		if ( $prev_lid !== $lid ) {
+			$changes['linkedOrderId'] = array( 'from' => $prev_lid, 'to' => $lid );
+		}
 	}
 
 	// Changing recurrence_rule ONLY affects the template itself; past/completed children stay untouched.
