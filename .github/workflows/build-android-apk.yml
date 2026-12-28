@@ -33,7 +33,7 @@ jobs:
       - name: Install dependencies, test, and build web bundle
         run: |
           if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
-          npx tsx --test src/utils/analytics.test.ts
+          npx tsx --test src/utils/analytics.test.ts src/utils/currency.test.ts src/utils/tasks.test.ts
           npm run build
 
       - name: Add Capacitor Android platform

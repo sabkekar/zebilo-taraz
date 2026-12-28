@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  CheckSquare,
   LayoutDashboard,
   Moon,
   Package,
@@ -41,6 +42,7 @@ import {
   normalizeStoreCurrencyCode,
 } from './utils/currency';
 import { OverviewView } from './components/OverviewView';
+import { TasksView } from './components/TasksView';
 import { OrdersView } from './components/OrdersView';
 import { ReportsView } from './components/ReportsView';
 import { ProductsView } from './components/ProductsView';
@@ -80,6 +82,7 @@ const STORAGE_CONN_KEY = 'taraz_woo_connection';
 
 const NAV_ITEMS: { key: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
   { key: 'overview', label: 'نمای کلی', icon: LayoutDashboard },
+  { key: 'tasks', label: 'وظایف', icon: CheckSquare },
   { key: 'orders', label: 'سفارش‌ها', icon: ShoppingBag },
   { key: 'reports', label: 'گزارش‌ها', icon: BarChart3 },
   { key: 'products', label: 'محصولات', icon: Package },
@@ -257,6 +260,9 @@ export default function App() {
         consumerSecret: '',
         storeName: wpCfg.storeName || 'فروشگاه زبیلو',
         storeCurrencyCode: normalizeStoreCurrencyCode(wpCfg.currency),
+        storeTimezone: wpCfg.storeTimezone,
+        storeToday: wpCfg.storeToday,
+        usesWpPlugin: true,
         pushSecret: '',
         rememberOnDevice: false,
         useServerEnv: false,
@@ -481,6 +487,9 @@ export default function App() {
         consumerSecret: '',
         storeName: login.storeName || envStatus.storeName || 'فروشگاه زبیلو',
         storeCurrencyCode: normalizeStoreCurrencyCode(login.storeCurrency),
+        storeTimezone: login.storeTimezone,
+        storeToday: login.storeToday,
+        usesWpPlugin: login.usesWpPlugin,
         pushSecret: '',
         rememberOnDevice: false,
         useServerEnv: login.hasServerWooEnv,
@@ -554,6 +563,9 @@ export default function App() {
 
   const handleSwitchToDemo = () => {
     purgeLegacyStoredKeys();
+    if (connection.mode === 'live' && !isWpPluginMode()) {
+      void wpLogoutSession(connection.siteUrl);
+    }
     setPagination(null);
     setConnection(DEFAULT_CONNECTION);
     setOrders(generateDemoOrders());
@@ -876,6 +888,15 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'tasks' && (
+            <TasksView
+              connection={connection}
+              orders={orders}
+              onGoToSettings={() => setActiveTab('settings')}
+              onNotify={notify}
+            />
+          )}
+
           {activeTab === 'orders' && (
             <OrdersView
               orders={orders}
@@ -953,7 +974,7 @@ export default function App() {
 
       {/* Mobile Fixed Bottom Tab Bar (respects safe-area-inset-bottom) */}
       <nav
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 min-h-16 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 min-h-16 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 items-center"
         aria-label="ناوبری موبایل"
       >
         {NAV_ITEMS.map(({ key, label, icon: Icon }) => {

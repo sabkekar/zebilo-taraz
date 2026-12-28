@@ -11,7 +11,67 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! defined( 'TARAZ_DB_VERSION' ) ) {
-	define( 'TARAZ_DB_VERSION', '1.1.0' );
+	define( 'TARAZ_DB_VERSION', '1.3.0' );
+}
+
+/**
+ * Resolve Taraz application role from WordPress capabilities without a parallel RBAC system.
+ * - owner:   manage_options (Administrator)
+ * - manager: manage_woocommerce without manage_options (Shop Manager)
+ */
+function taraz_user_role( $user = null ) {
+	if ( $user === null ) {
+		$user = wp_get_current_user();
+	}
+	if ( ! $user instanceof WP_User || ! $user->ID ) {
+		return 'none';
+	}
+	if ( user_can( $user, 'manage_options' ) ) {
+		return 'owner';
+	}
+	if ( user_can( $user, 'manage_woocommerce' ) ) {
+		return 'manager';
+	}
+	return 'none';
+}
+
+function taraz_current_user_is_owner() {
+	return taraz_user_role() === 'owner';
+}
+
+/**
+ * Store timezone helpers — WordPress configured timezone is the single source of truth.
+ */
+function taraz_store_timezone() {
+	if ( function_exists( 'wp_timezone' ) ) {
+		return wp_timezone();
+	}
+	$tz_string = get_option( 'timezone_string' );
+	if ( is_string( $tz_string ) && $tz_string !== '' ) {
+		try {
+			return new DateTimeZone( $tz_string );
+		} catch ( Exception $e ) {
+			// Fall back to UTC below.
+		}
+	}
+	return new DateTimeZone( 'UTC' );
+}
+
+function taraz_store_timezone_string() {
+	if ( function_exists( 'wp_timezone_string' ) ) {
+		return wp_timezone_string();
+	}
+	return taraz_store_timezone()->getName();
+}
+
+function taraz_store_today() {
+	$dt = new DateTimeImmutable( 'now', taraz_store_timezone() );
+	return $dt->format( 'Y-m-d' );
+}
+
+function taraz_store_tomorrow() {
+	$dt = new DateTimeImmutable( 'tomorrow', taraz_store_timezone() );
+	return $dt->format( 'Y-m-d' );
 }
 
 /**
@@ -42,9 +102,12 @@ function taraz_db_migrate() {
 	$t_expenses     = taraz_table( 'expenses' );
 	$t_misc_income  = taraz_table( 'misc_income' );
 	$t_order_ops    = taraz_table( 'order_ops' );
+	$t_order_issues = taraz_table( 'order_issues' );
 	$t_item_costs   = taraz_table( 'order_item_costs' );
 	$t_goals        = taraz_table( 'goals' );
 	$t_sync_runs    = taraz_table( 'sync_runs' );
+
+	$previous_version = (string) get_option( 'taraz_db_version', '0.0.0' );
 
 	$sql = "
 CREATE TABLE {$t_sessions} (
@@ -100,19 +163,31 @@ CREATE TABLE {$t_tasks} (
 	priority varchar(16) NOT NULL DEFAULT 'normal',
 	category varchar(48) NOT NULL DEFAULT 'general',
 	status varchar(24) NOT NULL DEFAULT 'todo',
+	assignee_user_id bigint(20) unsigned DEFAULT NULL,
+	assignee_name_snapshot varchar(120) DEFAULT NULL,
+	completion_note text DEFAULT NULL,
+	linked_order_id bigint(20) unsigned DEFAULT NULL,
 	recurrence_rule varchar(32) NOT NULL DEFAULT 'none',
+	recurrence_instance_key varchar(100) DEFAULT NULL,
 	parent_task_id bigint(20) unsigned DEFAULT NULL,
+	postpone_count int(10) unsigned NOT NULL DEFAULT 0,
 	source varchar(24) NOT NULL DEFAULT 'manual',
 	idempotency_key varchar(100) DEFAULT NULL,
 	completed_at datetime DEFAULT NULL,
+	deleted_at datetime DEFAULT NULL,
 	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
 	created_at datetime NOT NULL,
 	updated_at datetime NOT NULL,
 	PRIMARY KEY  (id),
 	UNIQUE KEY idempotency_key (idempotency_key),
+	UNIQUE KEY recurrence_instance_key (recurrence_instance_key),
 	KEY task_date (task_date),
 	KEY status (status),
-	KEY recurrence_rule (recurrence_rule)
+	KEY priority (priority),
+	KEY assignee_user_id (assignee_user_id),
+	KEY linked_order_id (linked_order_id),
+	KEY recurrence_rule (recurrence_rule),
+	KEY deleted_at (deleted_at)
 ) {$charset_collate};
 
 CREATE TABLE {$t_daily_rev} (
@@ -209,6 +284,30 @@ CREATE TABLE {$t_order_ops} (
 	KEY op_status (op_status)
 ) {$charset_collate};
 
+CREATE TABLE {$t_order_issues} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	order_id bigint(20) unsigned NOT NULL,
+	issue_type varchar(40) NOT NULL,
+	severity varchar(16) NOT NULL DEFAULT 'medium',
+	description text NOT NULL,
+	status varchar(24) NOT NULL DEFAULT 'open',
+	resolution_note text DEFAULT NULL,
+	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	created_by_snapshot varchar(120) DEFAULT NULL,
+	resolved_by bigint(20) unsigned DEFAULT NULL,
+	resolved_by_snapshot varchar(120) DEFAULT NULL,
+	resolved_at datetime DEFAULT NULL,
+	idempotency_key varchar(100) DEFAULT NULL,
+	version int(10) unsigned NOT NULL DEFAULT 1,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	UNIQUE KEY idempotency_key (idempotency_key),
+	KEY order_status (order_id, status),
+	KEY issue_type (issue_type),
+	KEY status_created (status, created_at)
+) {$charset_collate};
+
 CREATE TABLE {$t_item_costs} (
 	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 	order_id bigint(20) unsigned NOT NULL,
@@ -269,7 +368,211 @@ CREATE TABLE {$t_sync_runs} (
 ";
 
 	dbDelta( $sql );
-	update_option( 'taraz_db_version', TARAZ_DB_VERSION, false );
+
+	// Stage 2.2a strictly additive, guarded schema upgrades (1.2.0 -> 1.3.0).
+	// Using SHOW COLUMNS / SHOW INDEX avoids dbDelta duplicate-index quirks and preserves all existing data.
+	$errors = array();
+
+	// 1) taraz_idempotency structural columns (runtime lock logic deferred to Stage 2.2b).
+	$idem_columns = array(
+		'status'       => "varchar(16) NOT NULL DEFAULT 'completed'",
+		'request_hash' => 'char(64) DEFAULT NULL',
+		'http_status'  => 'smallint(5) unsigned NOT NULL DEFAULT 200',
+		'updated_at'   => 'datetime DEFAULT NULL',
+	);
+	foreach ( $idem_columns as $col_name => $col_def ) {
+		$err = taraz_db_ensure_column( $t_idempotency, $col_name, $col_def );
+		if ( $err !== '' ) {
+			$errors[] = $err;
+		}
+	}
+
+	// 2) taraz_order_ops operational columns & indexes.
+	$ops_columns = array(
+		'fulfillment_type'       => "varchar(16) NOT NULL DEFAULT 'delivery'",
+		'assignee_user_id'       => 'bigint(20) unsigned DEFAULT NULL',
+		'assignee_name_snapshot' => 'varchar(120) DEFAULT NULL',
+		'op_started_at'          => 'datetime DEFAULT NULL',
+		'op_ready_at'            => 'datetime DEFAULT NULL',
+		'op_out_for_delivery_at' => 'datetime DEFAULT NULL',
+		'op_delivered_at'        => 'datetime DEFAULT NULL',
+		'op_cancelled_at'        => 'datetime DEFAULT NULL',
+		'status_changed_at'      => 'datetime DEFAULT NULL',
+		'version'                => 'int(10) unsigned NOT NULL DEFAULT 1',
+	);
+	foreach ( $ops_columns as $col_name => $col_def ) {
+		$err = taraz_db_ensure_column( $t_order_ops, $col_name, $col_def );
+		if ( $err !== '' ) {
+			$errors[] = $err;
+		}
+	}
+
+	$ops_indexes = array(
+		'fulfillment_type'  => '`fulfillment_type`',
+		'assignee_user_id'  => '`assignee_user_id`',
+		'status_changed_at' => '`status_changed_at`',
+	);
+	foreach ( $ops_indexes as $idx_name => $idx_cols ) {
+		$err = taraz_db_ensure_index( $t_order_ops, $idx_name, $idx_cols );
+		if ( $err !== '' ) {
+			$errors[] = $err;
+		}
+	}
+
+	// 3) Verify taraz_order_issues table exists after dbDelta.
+	if ( ! taraz_db_table_exists( $t_order_issues ) ) {
+		$errors[] = "Table missing after dbDelta: {$t_order_issues}";
+	}
+
+	// 4) Guarded composite index on taraz_audit_logs for fast per-entity timeline lookup.
+	$audit_idx_err = taraz_db_ensure_index( $t_audit_logs, 'entity_lookup', '`entity_type`, `entity_id`, `created_at`' );
+	if ( $audit_idx_err !== '' ) {
+		$errors[] = $audit_idx_err;
+	}
+
+	$engines = taraz_db_get_table_engines();
+	update_option(
+		'taraz_db_last_migration',
+		array(
+			'fromVersion' => $previous_version,
+			'toVersion'   => TARAZ_DB_VERSION,
+			'status'      => empty( $errors ) ? 'ok' : 'error',
+			'errors'      => $errors,
+			'engines'     => $engines,
+			'migratedAt'  => gmdate( 'c' ),
+		),
+		false
+	);
+
+	// Only bump stored DB version when every additive step succeeded cleanly.
+	if ( empty( $errors ) ) {
+		update_option( 'taraz_db_version', TARAZ_DB_VERSION, false );
+	}
+}
+
+/**
+ * Low-level schema guard helpers for safe, idempotent migrations.
+ */
+function taraz_db_table_exists( $table ) {
+	global $wpdb;
+	return $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) ) === $table;
+}
+
+function taraz_db_column_exists( $table, $column ) {
+	global $wpdb;
+	if ( ! taraz_db_table_exists( $table ) ) {
+		return false;
+	}
+	$row = $wpdb->get_row( $wpdb->prepare( "SHOW COLUMNS FROM `{$table}` LIKE %s", $wpdb->esc_like( $column ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	return ! empty( $row );
+}
+
+function taraz_db_index_exists( $table, $index_name ) {
+	global $wpdb;
+	if ( ! taraz_db_table_exists( $table ) ) {
+		return false;
+	}
+	$row = $wpdb->get_row( $wpdb->prepare( "SHOW INDEX FROM `{$table}` WHERE Key_name = %s", $index_name ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	return ! empty( $row );
+}
+
+function taraz_db_ensure_column( $table, $column, $definition ) {
+	global $wpdb;
+	$clean_col = preg_replace( '/[^a-zA-Z0-9_]/', '', (string) $column );
+	if ( $clean_col === '' || ! taraz_db_table_exists( $table ) ) {
+		return "Cannot add column {$column}: table missing ({$table})";
+	}
+	if ( taraz_db_column_exists( $table, $clean_col ) ) {
+		return '';
+	}
+	$res = $wpdb->query( "ALTER TABLE `{$table}` ADD COLUMN `{$clean_col}` {$definition}" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	if ( $res === false ) {
+		return "Failed adding column {$table}.{$clean_col}: " . (string) $wpdb->last_error;
+	}
+	return '';
+}
+
+function taraz_db_ensure_index( $table, $index_name, $columns_sql, $unique = false ) {
+	global $wpdb;
+	$clean_idx = preg_replace( '/[^a-zA-Z0-9_]/', '', (string) $index_name );
+	if ( $clean_idx === '' || ! taraz_db_table_exists( $table ) ) {
+		return "Cannot add index {$index_name}: table missing ({$table})";
+	}
+	if ( taraz_db_index_exists( $table, $clean_idx ) ) {
+		return '';
+	}
+	$keyword = $unique ? 'UNIQUE INDEX' : 'INDEX';
+	$res     = $wpdb->query( "ALTER TABLE `{$table}` ADD {$keyword} `{$clean_idx}` ({$columns_sql})" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	if ( $res === false ) {
+		return "Failed adding index {$table}.{$clean_idx}: " . (string) $wpdb->last_error;
+	}
+	return '';
+}
+
+/**
+ * Inspect Storage Engine of all Taraz management tables (read-only diagnostic).
+ */
+function taraz_db_get_table_engines() {
+	global $wpdb;
+	$suffixes = array(
+		'sessions',
+		'idempotency',
+		'audit_logs',
+		'tasks',
+		'daily_reviews',
+		'journal',
+		'expenses',
+		'misc_income',
+		'order_ops',
+		'order_issues',
+		'order_item_costs',
+		'goals',
+		'sync_runs',
+	);
+	$table_map = array();
+	foreach ( $suffixes as $suffix ) {
+		$table_map[ taraz_table( $suffix ) ] = $suffix;
+	}
+	$names        = array_keys( $table_map );
+	$placeholders = implode( ', ', array_fill( 0, count( $names ), '%s' ) );
+
+	$rows = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ({$placeholders})", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			...$names
+		),
+		ARRAY_A
+	);
+
+	$found = array();
+	if ( is_array( $rows ) ) {
+		foreach ( $rows as $row ) {
+			if ( isset( $row['TABLE_NAME'] ) ) {
+				$found[ (string) $row['TABLE_NAME'] ] = strtoupper( (string) ( $row['ENGINE'] ?? '' ) );
+			}
+		}
+	}
+
+	$tables            = array();
+	$all_transactional = true;
+	foreach ( $table_map as $full_name => $suffix ) {
+		$exists = array_key_exists( $full_name, $found );
+		$engine = $exists ? $found[ $full_name ] : null;
+		if ( ! $exists || $engine !== 'INNODB' ) {
+			$all_transactional = false;
+		}
+		$tables[ $suffix ] = array(
+			'table'  => $full_name,
+			'exists' => $exists,
+			'engine' => $engine,
+		);
+	}
+
+	return array(
+		'checkedAt'        => gmdate( 'c' ),
+		'allTransactional' => $all_transactional,
+		'tables'           => $tables,
+	);
 }
 
 /**
@@ -340,10 +643,39 @@ function taraz_session_create( $user_id, $device_name = '', $platform = 'web', $
 		return null;
 	}
 
+	if ( mt_rand( 1, 20 ) === 1 ) {
+		taraz_db_prune_expired();
+	}
+
 	return array(
 		'token'     => $raw_token,
 		'expiresAt' => gmdate( 'c', strtotime( $expires_at . ' UTC' ) ),
 		'sessionId' => (int) $wpdb->insert_id,
+	);
+}
+
+/**
+ * Opportunistically prune expired/revoked sessions and old idempotency records.
+ */
+function taraz_db_prune_expired() {
+	global $wpdb;
+	$sessions_table = taraz_table( 'sessions' );
+	$idem_table     = taraz_table( 'idempotency' );
+	$now_utc        = gmdate( 'Y-m-d H:i:s' );
+	$idem_cutoff    = gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS );
+
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$sessions_table} WHERE expires_at < %s OR (revoked_at IS NOT NULL AND revoked_at < %s)",
+			$now_utc,
+			$idem_cutoff
+		)
+	);
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$idem_table} WHERE created_at < %s",
+			$idem_cutoff
+		)
 	);
 }
 
@@ -460,17 +792,20 @@ function taraz_extract_idempotency_key( WP_REST_Request $request ) {
 	return substr( $clean, 0, 100 );
 }
 
-function taraz_idempotency_get( $request_key, $endpoint ) {
+function taraz_idempotency_get( $request_key, $endpoint, $user_id = 0 ) {
 	global $wpdb;
 	if ( $request_key === '' ) {
 		return null;
 	}
-	$table = taraz_table( 'idempotency' );
-	$row   = $wpdb->get_row(
+	$table  = taraz_table( 'idempotency' );
+	$cutoff = gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS );
+	$row    = $wpdb->get_row(
 		$wpdb->prepare(
-			"SELECT response_json FROM {$table} WHERE request_key = %s AND endpoint = %s LIMIT 1",
+			"SELECT response_json FROM {$table} WHERE request_key = %s AND endpoint = %s AND user_id = %d AND created_at >= %s LIMIT 1",
 			$request_key,
-			sanitize_text_field( $endpoint )
+			sanitize_text_field( $endpoint ),
+			absint( $user_id ),
+			$cutoff
 		)
 	);
 	if ( ! $row || empty( $row->response_json ) ) {
@@ -486,17 +821,23 @@ function taraz_idempotency_save( $request_key, $endpoint, $response_data, $user_
 		return;
 	}
 	$table = taraz_table( 'idempotency' );
-	$wpdb->replace(
-		$table,
-		array(
-			'request_key'   => $request_key,
-			'endpoint'      => substr( sanitize_text_field( $endpoint ), 0, 120 ),
-			'user_id'       => absint( $user_id ),
-			'response_json' => wp_json_encode( $response_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ),
-			'created_at'    => gmdate( 'Y-m-d H:i:s' ),
-		),
-		array( '%s', '%s', '%d', '%s', '%s' )
+	$now   = gmdate( 'Y-m-d H:i:s' );
+
+	// Use INSERT IGNORE semantics so a colliding key never overwrites another user's or endpoint's record.
+	$wpdb->query(
+		$wpdb->prepare(
+			"INSERT IGNORE INTO {$table} (request_key, endpoint, user_id, response_json, created_at) VALUES (%s, %s, %d, %s, %s)",
+			$request_key,
+			substr( sanitize_text_field( $endpoint ), 0, 120 ),
+			absint( $user_id ),
+			wp_json_encode( $response_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ),
+			$now
+		)
 	);
+
+	if ( mt_rand( 1, 20 ) === 1 ) {
+		taraz_db_prune_expired();
+	}
 }
 
 /**

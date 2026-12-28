@@ -31,6 +31,8 @@ export interface WpLoginResult {
   siteUrl: string;
   storeName: string;
   storeCurrency?: StoreCurrencyCode;
+  storeTimezone?: string;
+  storeToday?: string;
   usesWpPlugin: boolean;
   hasServerWooEnv: boolean;
   user: WpUserInfo;
@@ -42,6 +44,8 @@ export interface TarazWpConfig {
   siteUrl: string;
   storeName: string;
   currency?: string;
+  storeTimezone?: string;
+  storeToday?: string;
   version?: string;
   dbVersion?: string;
   currentUser?: WpUserInfo | null;
@@ -446,12 +450,15 @@ export async function wpLoginWithAppPassword(params: {
       siteUrl: cleanUrl,
       storeName: safeString(data.storeName, 'فروشگاه زبیلو'),
       storeCurrency: safeString(data.storeCurrency, '').toUpperCase() === 'IRR' ? 'IRR' : 'IRT',
+      storeTimezone: safeString(data.storeTimezone, '') || undefined,
+      storeToday: safeString(data.storeToday, '') || undefined,
       usesWpPlugin: true,
       hasServerWooEnv: false,
       user: {
         id: safeNumber(u.id, 0),
         displayName: safeString(u.displayName, params.username.trim()),
         username: safeString(u.username, params.username.trim()),
+        role: u.role === 'owner' ? 'owner' : 'manager',
       },
     };
   }

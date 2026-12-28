@@ -41,7 +41,10 @@ interface ServerSession {
     id: number;
     displayName: string;
     username: string;
+    role: 'owner' | 'manager';
   };
+  storeTimezone?: string;
+  storeToday?: string;
   wpPluginToken?: string;
   usesWpPlugin: boolean;
   expiresAtMs: number;
@@ -49,12 +52,21 @@ interface ServerSession {
 
 interface IdempotencyEntry {
   endpoint: string;
+  actorScope: string;
   response: Record<string, unknown>;
   expiresAtMs: number;
 }
 
+interface LoginThrottleEntry {
+  count: number;
+  resetAtMs: number;
+}
+
 const activeSessions = new Map<string, ServerSession>();
 const idempotencyCache = new Map<string, IdempotencyEntry>();
+const loginThrottle = new Map<string, LoginThrottleEntry>();
+const LOGIN_THROTTLE_MAX = 10;
+const LOGIN_THROTTLE_WINDOW_MS = 15 * 60 * 1000;
 
 function pruneExpiredMaps() {
   const now = Date.now();
@@ -64,6 +76,22 @@ function pruneExpiredMaps() {
   for (const [k, e] of idempotencyCache.entries()) {
     if (e.expiresAtMs <= now) idempotencyCache.delete(k);
   }
+  for (const [k, t] of loginThrottle.entries()) {
+    if (t.resetAtMs <= now) loginThrottle.delete(k);
+  }
+}
+
+function getIdempotencyActorScope(req: express.Request, credentials: WooCredentials): string {
+  const session = getAuthenticatedSession(req);
+  if (session) {
+    return `wp:${session.user.id}:${session.siteUrl}`;
+  }
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${credentials.siteUrl}|${credentials.consumerKey}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `key:${digest}`;
 }
 
 function getBearerTokenFromReq(req: express.Request): string {
@@ -98,23 +126,35 @@ function extractIdempotencyKey(req: express.Request): string {
   return clean.length >= 8 ? clean.slice(0, 100) : '';
 }
 
-function getCachedIdempotency(key: string, endpoint: string): Record<string, unknown> | null {
+function getCachedIdempotency(
+  key: string,
+  endpoint: string,
+  actorScope: string,
+): Record<string, unknown> | null {
   if (!key) return null;
   pruneExpiredMaps();
-  const entry = idempotencyCache.get(key);
-  if (!entry || entry.endpoint !== endpoint || entry.expiresAtMs <= Date.now()) {
+  const scopedKey = `${actorScope}|${endpoint}|${key}`;
+  const entry = idempotencyCache.get(scopedKey);
+  if (!entry || entry.endpoint !== endpoint || entry.actorScope !== actorScope || entry.expiresAtMs <= Date.now()) {
     return null;
   }
   return entry.response;
 }
 
-function setCachedIdempotency(key: string, endpoint: string, response: Record<string, unknown>) {
+function setCachedIdempotency(
+  key: string,
+  endpoint: string,
+  actorScope: string,
+  response: Record<string, unknown>,
+) {
   if (!key) return;
   if (idempotencyCache.size > 500) {
     pruneExpiredMaps();
   }
-  idempotencyCache.set(key, {
+  const scopedKey = `${actorScope}|${endpoint}|${key}`;
+  idempotencyCache.set(scopedKey, {
     endpoint,
+    actorScope,
     response,
     expiresAtMs: Date.now() + IDEMPOTENCY_TTL_MS,
   });
@@ -519,12 +559,37 @@ async function startServer() {
       const baseUrl = await validateAndNormalizeStoreUrl(siteUrlInput, true);
       const normalizedBase = baseUrl.pathname.replace(/\/+$/, '');
 
+      pruneExpiredMaps();
+      const throttleKey = crypto
+        .createHash('sha256')
+        .update(`${req.ip || 'unknown'}|${username.toLowerCase()}`)
+        .digest('hex');
+      const throttleEntry = loginThrottle.get(throttleKey);
+      if (throttleEntry && throttleEntry.resetAtMs > Date.now() && throttleEntry.count >= LOGIN_THROTTLE_MAX) {
+        res.status(429).json({
+          ok: false,
+          error: 'تعداد تلاش‌های ناموفق زیاد بوده است. لطفاً ۱۵ دقیقه دیگر دوباره امتحان کنید.',
+        });
+        return;
+      }
+      const recordLoginFailure = () => {
+        const now = Date.now();
+        const prev = loginThrottle.get(throttleKey);
+        if (!prev || prev.resetAtMs <= now) {
+          loginThrottle.set(throttleKey, { count: 1, resetAtMs: now + LOGIN_THROTTLE_WINDOW_MS });
+        } else {
+          loginThrottle.set(throttleKey, { count: prev.count + 1, resetAtMs: prev.resetAtMs });
+        }
+      };
+
       // 1) Prefer upgraded Taraz WP plugin auth endpoint (/wp-json/taraz/v1/auth/login)
       let wpPluginToken: string | undefined;
       let usesWpPlugin = false;
       let storeName = envCreds?.storeName || 'فروشگاه زبیلو';
       let storeCurrency: string | undefined;
-      let userObj: { id: number; displayName: string; username: string } | null = null;
+      let storeTimezone: string | undefined;
+      let storeToday: string | undefined;
+      let userObj: { id: number; displayName: string; username: string; role: 'owner' | 'manager' } | null = null;
 
       try {
         const pluginLoginUrl = new URL(baseUrl.toString());
@@ -535,7 +600,7 @@ async function startServer() {
           headers: {
             'Content-Type': 'application/json',
             Accept: 'application/json',
-            'User-Agent': 'Taraz-WooCommerce-Manager/1.1',
+            'User-Agent': 'Taraz-WooCommerce-Manager/1.2',
           },
           body: JSON.stringify({
             username,
@@ -554,13 +619,17 @@ async function startServer() {
             usesWpPlugin = true;
             storeName = safeString(data.storeName, storeName);
             storeCurrency = safeString(data.storeCurrency, '').toUpperCase() || undefined;
+            storeTimezone = safeString(data.storeTimezone, '') || undefined;
+            storeToday = safeString(data.storeToday, '') || undefined;
             userObj = {
               id: safeNumber(u.id, 0),
               displayName: safeString(u.displayName, username),
               username: safeString(u.username, username),
+              role: u.role === 'owner' ? 'owner' : 'manager',
             };
           }
-        } else if (pluginResp.status === 401 || pluginResp.status === 403) {
+        } else if (pluginResp.status === 401 || pluginResp.status === 403 || pluginResp.status === 429) {
+          if (pluginResp.status === 401) recordLoginFailure();
           const errData = (await pluginResp.json().catch(() => ({}))) as Record<string, unknown>;
           res.status(pluginResp.status).json({
             ok: false,
@@ -591,6 +660,7 @@ async function startServer() {
         });
 
         if (meResp.status === 401 || meResp.status === 403) {
+          recordLoginFailure();
           res.status(401).json({
             ok: false,
             error: 'نام کاربری یا رمز برنامه (Application Password) وردپرس نامعتبر است.',
@@ -624,13 +694,16 @@ async function startServer() {
           return;
         }
 
+        const isOwner = caps.manage_options === true || roles.includes('administrator');
         userObj = {
           id: safeNumber(meData.id, 0),
           displayName: safeString(meData.name, username),
           username: safeString(meData.slug, username),
+          role: isOwner ? 'owner' : 'manager',
         };
       }
 
+      loginThrottle.delete(throttleKey);
       const sessionToken = `tzweb_${crypto.randomBytes(32).toString('hex')}`;
       const expiresAtMs = Date.now() + SESSION_TTL_MS;
       activeSessions.set(sessionToken, {
@@ -638,6 +711,8 @@ async function startServer() {
         siteUrl: baseUrl.toString().replace(/\/+$/, ''),
         storeName,
         storeCurrency,
+        storeTimezone,
+        storeToday,
         user: userObj,
         wpPluginToken,
         usesWpPlugin,
@@ -651,6 +726,8 @@ async function startServer() {
         siteUrl: baseUrl.toString().replace(/\/+$/, ''),
         storeName,
         storeCurrency,
+        storeTimezone,
+        storeToday,
         usesWpPlugin,
         hasServerWooEnv: Boolean(envCreds),
         user: userObj,
@@ -918,14 +995,15 @@ async function startServer() {
 
   app.post('/api/woo/orders/update', async (req, res) => {
     try {
+      const credentials = parseCredentials(req);
+      const actorScope = getIdempotencyActorScope(req, credentials);
       const idemKey = extractIdempotencyKey(req);
-      const cached = getCachedIdempotency(idemKey, 'orders/update');
+      const cached = getCachedIdempotency(idemKey, 'orders/update', actorScope);
       if (cached) {
         res.json(cached);
         return;
       }
 
-      const credentials = parseCredentials(req);
       const baseUrl = await validateAndNormalizeStoreUrl(credentials.siteUrl);
       const body = req.body as Record<string, unknown>;
       const orderId = Number(body.orderId);
@@ -963,7 +1041,7 @@ async function startServer() {
       }
 
       const responseData = { ok: true, orderId, status: status || undefined };
-      setCachedIdempotency(idemKey, 'orders/update', responseData);
+      setCachedIdempotency(idemKey, 'orders/update', actorScope, responseData);
       res.json(responseData);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'خطا در به‌روزرسانی سفارش.';
@@ -1031,14 +1109,15 @@ async function startServer() {
 
   app.post('/api/woo/products/update', async (req, res) => {
     try {
+      const credentials = parseCredentials(req);
+      const actorScope = getIdempotencyActorScope(req, credentials);
       const idemKey = extractIdempotencyKey(req);
-      const cached = getCachedIdempotency(idemKey, 'products/update');
+      const cached = getCachedIdempotency(idemKey, 'products/update', actorScope);
       if (cached) {
         res.json(cached);
         return;
       }
 
-      const credentials = parseCredentials(req);
       const baseUrl = await validateAndNormalizeStoreUrl(credentials.siteUrl);
       const body = req.body as Record<string, unknown>;
       const productId = Number(body.productId);
@@ -1070,7 +1149,20 @@ async function startServer() {
           res.status(400).json({ ok: false, error: 'قیمت وارد شده نامعتبر است.' });
           return;
         }
-        payload.regular_price = String(Math.round(price));
+        const roundedPrice = Math.round(price);
+        payload.regular_price = String(roundedPrice);
+        // Check existing sale_price so lowering regular_price below sale_price never breaks WooCommerce pricing.
+        try {
+          const existing = (await wooRequest(baseUrl, credentials, `products/${productId}`, {
+            query: { _fields: 'sale_price' },
+          })) as Record<string, unknown>;
+          const existingSale = safeString(existing.sale_price, '');
+          if (existingSale && Number.isFinite(Number(existingSale)) && Number(existingSale) >= roundedPrice) {
+            payload.sale_price = '';
+          }
+        } catch {
+          // Proceed with regular_price update if pre-read fails
+        }
       }
 
       await wooRequest(baseUrl, credentials, `products/${productId}`, {
@@ -1078,11 +1170,85 @@ async function startServer() {
         body: payload,
       });
 
-      const responseData = { ok: true, productId, stockQuantity, manageStock, price };
-      setCachedIdempotency(idemKey, 'products/update', responseData);
+      const responseData = {
+        ok: true,
+        productId,
+        stockQuantity,
+        manageStock,
+        price,
+        saleCleared: payload.sale_price === '',
+      };
+      setCachedIdempotency(idemKey, 'products/update', actorScope, responseData);
       res.json(responseData);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'خطا در به‌روزرسانی موجودی محصول.';
+      res.status(getHttpStatus(err)).json({ ok: false, error: message });
+    }
+  });
+
+  // Authenticated proxy for Taraz WordPress Plugin v1.2+ management APIs (tasks, etc.).
+  const ALLOWED_TARAZ_PROXY_PREFIXES = ['/tasks'];
+  app.all(/^\/api\/taraz(\/.*)$/, async (req, res) => {
+    try {
+      const session = getAuthenticatedSession(req);
+      if (!session) {
+        res.status(401).json({ ok: false, error: 'برای دسترسی به مدیریت روزانه، ابتدا با حساب وردپرس وارد شوید.' });
+        return;
+      }
+      if (!session.usesWpPlugin || !session.wpPluginToken) {
+        res.status(503).json({
+          ok: false,
+          error: 'افزونه تراز نسخه ۱.۲ یا بالاتر روی وردپرس فعال نیست. برای ذخیره وظایف در دیتابیس مرکزی، فایل zip افزونه را روی وردپرس نصب کنید.',
+        });
+        return;
+      }
+      const subPath = req.params[0] || '';
+      if (!ALLOWED_TARAZ_PROXY_PREFIXES.some((prefix) => subPath === prefix || subPath.startsWith(`${prefix}/`))) {
+        res.status(403).json({ ok: false, error: 'مسیر درخواستی مجاز نیست.' });
+        return;
+      }
+
+      const baseUrl = await validateAndNormalizeStoreUrl(session.siteUrl, true);
+      const targetUrl = new URL(baseUrl.toString());
+      targetUrl.pathname = `${targetUrl.pathname.replace(/\/+$/, '')}/wp-json/taraz/v1${subPath}`;
+      for (const [k, v] of Object.entries(req.query)) {
+        if (typeof v === 'string') {
+          targetUrl.searchParams.set(k, v);
+        }
+      }
+
+      const method = req.method.toUpperCase() === 'GET' ? 'GET' : 'POST';
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${session.wpPluginToken}`,
+        Accept: 'application/json',
+        'User-Agent': 'Taraz-WooCommerce-Manager/1.2',
+      };
+      const idemKey = extractIdempotencyKey(req);
+      if (idemKey) {
+        headers['X-Idempotency-Key'] = idemKey;
+      }
+      let bodyStr: string | undefined;
+      if (method === 'POST') {
+        headers['Content-Type'] = 'application/json';
+        bodyStr = JSON.stringify(req.body ?? {});
+      }
+
+      const upstream = await fetch(targetUrl.toString(), {
+        method,
+        redirect: 'error',
+        headers,
+        body: bodyStr,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      const text = await upstream.text();
+      res.status(upstream.status);
+      try {
+        res.json(JSON.parse(text));
+      } catch {
+        res.json({ ok: false, error: `پاسخ نامعتبر از افزونه وردپرس (کد ${upstream.status}).` });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'خطا در ارتباط با افزونه تراز.';
       res.status(getHttpStatus(err)).json({ ok: false, error: message });
     }
   });

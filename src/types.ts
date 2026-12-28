@@ -7,7 +7,9 @@ export type OrderStatus =
   | 'refunded'
   | 'failed';
 
-export type NavTab = 'overview' | 'orders' | 'reports' | 'products' | 'settings';
+export type NavTab = 'overview' | 'tasks' | 'orders' | 'reports' | 'products' | 'settings';
+
+export type UserRole = 'owner' | 'manager';
 
 export type DateRangeKey = 'today' | '7d' | '30d' | '90d';
 
@@ -36,6 +38,82 @@ export interface WpUserInfo {
   id: number;
   displayName: string;
   username: string;
+  role?: UserRole;
+}
+
+export type TaskPriority = 'urgent' | 'high' | 'normal' | 'low';
+
+export type TaskStatus = 'todo' | 'in_progress' | 'done' | 'cancelled';
+
+export type TaskRecurrenceRule = 'none' | 'daily' | 'weekly' | 'monthly';
+
+export interface TaskCategory {
+  key: string;
+  label: string;
+  isCustom?: boolean;
+}
+
+export interface TaskStaffMember {
+  id: number;
+  displayName: string;
+  username: string;
+  role: UserRole;
+}
+
+export interface TaskItem {
+  id: number;
+  title: string;
+  notes: string;
+  taskDate: string; // YYYY-MM-DD in store timezone
+  dueTime: string | null; // HH:MM
+  priority: TaskPriority;
+  category: string;
+  status: TaskStatus;
+  assigneeUserId: number | null;
+  assigneeName: string | null;
+  completionNote: string;
+  linkedOrderId: number | null;
+  recurrenceRule: TaskRecurrenceRule;
+  recurrenceInstanceKey?: string | null;
+  parentTaskId: number | null;
+  postponeCount: number;
+  source: 'manual' | 'recurring' | 'journal' | string;
+  completedAt: string | null;
+  deletedAt: string | null;
+  createdBy: number;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskCounts {
+  active: number;
+  today: number;
+  todayDone: number;
+  overdue: number;
+  todo: number;
+  inProgress: number;
+  done: number;
+  cancelled: number;
+  deleted: number;
+}
+
+export interface TaskHistoryEntry {
+  id: number;
+  eventType: string;
+  actorName: string;
+  message: string;
+  context: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface TasksMeta {
+  storeTimezone: string;
+  storeToday: string;
+  storeTomorrow: string;
+  categories: TaskCategory[];
+  staff: TaskStaffMember[];
+  currentRole: UserRole;
 }
 
 export interface OrderItem {
@@ -98,6 +176,9 @@ export interface StoreConnection {
   consumerSecret: string;
   storeName: string;
   storeCurrencyCode: StoreCurrencyCode;
+  storeTimezone?: string;
+  storeToday?: string;
+  usesWpPlugin?: boolean;
   pushSecret: string;
   rememberOnDevice: boolean;
   useServerEnv?: boolean;
