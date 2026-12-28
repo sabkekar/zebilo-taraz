@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   LayoutDashboard,
@@ -54,6 +54,13 @@ import {
   wooUpdateOrder,
   wooUpdateProduct,
 } from './lib/wooClient';
+import {
+  type BackgroundMonitorSettings,
+  loadBackgroundMonitorSettings,
+  playOrderAlertChime,
+  saveBackgroundMonitorSettings,
+} from './lib/backgroundMonitor';
+import { showBrowserNotification } from './lib/pushNotifications';
 
 const STORAGE_THEME_KEY = 'taraz_theme';
 const STORAGE_CURRENCY_KEY = 'taraz_currency';
@@ -132,8 +139,28 @@ export default function App() {
   const [savingProductId, setSavingProductId] = useState<number | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: 'success' | 'error' } | null>(null);
+  const [bgSettings, setBgSettings] = useState<BackgroundMonitorSettings>(
+    loadBackgroundMonitorSettings,
+  );
+  const knownOrderIdsRef = useRef<Set<number> | null>(null);
+  const bgSettingsRef = useRef<BackgroundMonitorSettings>(bgSettings);
+  const connectionRef = useRef<StoreConnection>(connection);
+  const syncingRef = useRef<boolean>(false);
 
   const isOnline = useOnlineStatus();
+
+  useEffect(() => {
+    bgSettingsRef.current = bgSettings;
+    saveBackgroundMonitorSettings(bgSettings);
+  }, [bgSettings]);
+
+  useEffect(() => {
+    connectionRef.current = connection;
+  }, [connection]);
+
+  useEffect(() => {
+    syncingRef.current = syncing;
+  }, [syncing]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -234,6 +261,44 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Periodic live order polling + auto-sync on app resume / reconnect
+  useEffect(() => {
+    if (connection.mode !== 'live' || !bgSettings.enabled) {
+      return;
+    }
+
+    const triggerSilentCheck = () => {
+      if (syncingRef.current) return;
+      const conn = connectionRef.current;
+      if (conn.mode === 'live') {
+        void syncLiveStore(conn, true);
+      }
+    };
+
+    const intervalMs = bgSettings.intervalMinutes * 60 * 1000;
+    const timer = window.setInterval(triggerSilentCheck, intervalMs);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSilentCheck();
+      }
+    };
+    const onOnline = () => triggerSilentCheck();
+    const onFocus = () => triggerSilentCheck();
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connection.mode, bgSettings.enabled, bgSettings.intervalMinutes]);
+
   const syncLiveStore = async (conn: StoreConnection, silent = false) => {
     setSyncing(true);
     try {
@@ -243,7 +308,30 @@ export default function App() {
         consumerSecret: conn.consumerSecret,
         useServerEnv: conn.useServerEnv,
       });
-      setOrders(Array.isArray(data.orders) ? data.orders : []);
+      const incomingOrders = Array.isArray(data.orders) ? data.orders : [];
+
+      // Detect genuinely new orders after the initial sync for this store
+      const prevIds = knownOrderIdsRef.current;
+      const nextIds = new Set(incomingOrders.map((o) => o.id));
+      if (prevIds !== null && prevIds.size > 0 && bgSettingsRef.current.enabled) {
+        const newOrders = incomingOrders.filter((o) => !prevIds.has(o.id));
+        if (newOrders.length > 0) {
+          const newest = newOrders[0];
+          const title =
+            newOrders.length === 1
+              ? `سفارش جدید #${newest.number}`
+              : `${formatNumber(newOrders.length)} سفارش جدید ثبت شد`;
+          const body = `${newest.customerName} — ${newest.city}`;
+          if (bgSettingsRef.current.soundAlert) {
+            playOrderAlertChime();
+          }
+          void showBrowserNotification(title, body, newest.id);
+          notify(title, 'success');
+        }
+      }
+      knownOrderIdsRef.current = nextIds;
+
+      setOrders(incomingOrders);
       setProducts(Array.isArray(data.products) ? data.products : []);
       const updatedConn: StoreConnection = {
         ...conn,
@@ -665,11 +753,16 @@ export default function App() {
               currency={currency}
               darkMode={darkMode}
               syncing={syncing}
+              bgSettings={bgSettings}
+              onBgSettingsChange={setBgSettings}
               onCurrencyChange={setCurrency}
               onToggleDarkMode={() => setDarkMode((prev) => !prev)}
               onTestConnection={handleTestConnection}
               onConnectAndSync={handleConnectAndSync}
-              onSwitchToDemo={handleSwitchToDemo}
+              onSwitchToDemo={() => {
+                knownOrderIdsRef.current = null;
+                handleSwitchToDemo();
+              }}
               onNotify={notify}
             />
           )}

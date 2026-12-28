@@ -36,6 +36,8 @@ if (fs.existsSync(manifestPath)) {
     'android.permission.POST_NOTIFICATIONS',
     'android.permission.VIBRATE',
     'android.permission.WAKE_LOCK',
+    'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+    'android.permission.RECEIVE_BOOT_COMPLETED',
   ];
 
   for (const perm of permissions) {
@@ -171,4 +173,187 @@ if (fs.existsSync(activityMainPath)) {
     fs.writeFileSync(activityMainPath, layout, 'utf8');
     console.log('Updated activity_main.xml with fitsSystemWindows="true" to prevent status bar overlap.');
   }
+}
+
+// 8. Install lightweight native Android bridge in MainActivity.java (battery exemption + native order notifications)
+const mainActivityPath = path.join(appDir, 'src', 'main', 'java', 'ir', 'zabilo', 'manager', 'MainActivity.java');
+if (fs.existsSync(path.dirname(mainActivityPath))) {
+  const mainActivitySource = `package ir.zabilo.manager;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.webkit.JavascriptInterface;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    private static final String CHANNEL_ID = "${CHANNEL_ID}";
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        ensureNotificationChannel();
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().addJavascriptInterface(new TarazNativeBridge(this), "TarazNative");
+        }
+    }
+
+    private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            NotificationChannel existing = manager.getNotificationChannel(CHANNEL_ID);
+            if (existing == null) {
+                NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID,
+                    "سفارش‌های جدید ووکامرس",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                channel.setDescription("اعلان فوری هنگام ثبت سفارش جدید در فروشگاه");
+                channel.enableVibration(true);
+                channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                manager.createNotificationChannel(channel);
+            }
+        }
+    }
+
+    private static class TarazNativeBridge {
+        private final MainActivity activity;
+
+        TarazNativeBridge(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @JavascriptInterface
+        public boolean isIgnoringBatteryOptimizations() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                return true;
+            }
+            try {
+                PowerManager pm = (PowerManager) activity.getSystemService(Context.POWER_SERVICE);
+                return pm != null && pm.isIgnoringBatteryOptimizations(activity.getPackageName());
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void requestIgnoreBatteryOptimizations() {
+            activity.runOnUiThread(() -> {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        PowerManager pm = (PowerManager) activity.getSystemService(Context.POWER_SERVICE);
+                        if (pm != null && pm.isIgnoringBatteryOptimizations(activity.getPackageName())) {
+                            openAppDetailsSettings();
+                            return;
+                        }
+                        Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        intent.setData(Uri.parse("package:" + activity.getPackageName()));
+                        activity.startActivity(intent);
+                        return;
+                    }
+                    openAppDetailsSettings();
+                } catch (Exception ignored) {
+                    openAppDetailsSettings();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openAppNotificationSettings() {
+            activity.runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        intent.setAction(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                        intent.putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName());
+                    } else {
+                        intent.setAction(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                        intent.setData(Uri.parse("package:" + activity.getPackageName()));
+                    }
+                    activity.startActivity(intent);
+                } catch (Exception ignored) {
+                    openAppDetailsSettings();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openAppDetailsSettings() {
+            activity.runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    intent.setData(Uri.parse("package:" + activity.getPackageName()));
+                    activity.startActivity(intent);
+                } catch (Exception ignored) {
+                    // Ignore if system settings cannot be opened
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void showOrderNotification(String title, String body, int orderId) {
+            try {
+                NotificationManager manager = (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager == null) return;
+                activity.ensureNotificationChannel();
+
+                String safeTitle = title == null ? "سفارش جدید ثبت شد" : title.substring(0, Math.min(title.length(), 120));
+                String safeBody = body == null ? "" : body.substring(0, Math.min(body.length(), 240));
+
+                Intent tapIntent = new Intent(activity, MainActivity.class);
+                tapIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                if (orderId > 0) {
+                    tapIntent.putExtra("order_id", String.valueOf(orderId));
+                }
+
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    flags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent pendingIntent = PendingIntent.getActivity(
+                    activity,
+                    orderId > 0 ? orderId : 1001,
+                    tapIntent,
+                    flags
+                );
+
+                Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(activity, CHANNEL_ID)
+                    : new Notification.Builder(activity);
+
+                builder
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(safeTitle)
+                    .setContentText(safeBody)
+                    .setContentIntent(pendingIntent)
+                    .setAutoCancel(true);
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    builder.setVisibility(Notification.VISIBILITY_PUBLIC);
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    builder.setPriority(Notification.PRIORITY_HIGH);
+                    builder.setDefaults(Notification.DEFAULT_ALL);
+                }
+
+                int notifId = orderId > 0 ? orderId : (int) (System.currentTimeMillis() & 0x7fffffff);
+                manager.notify(notifId, builder.build());
+            } catch (Exception ignored) {
+                // Ignore notification errors if permission is revoked
+            }
+        }
+    }
+}
+`;
+  fs.writeFileSync(mainActivityPath, mainActivitySource, 'utf8');
+  console.log('Installed TarazNativeBridge in MainActivity.java for battery exemption and native notifications.');
 }

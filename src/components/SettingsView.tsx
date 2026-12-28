@@ -11,6 +11,8 @@ import {
   Smartphone,
   ChevronDown,
   ChevronUp,
+  BatteryCharging,
+  Volume2,
 } from 'lucide-react';
 import type { CurrencyUnit, StoreConnection } from '../types';
 import { formatJalaliFull, validateStoreUrlClient } from '../utils/analytics';
@@ -24,12 +26,24 @@ import {
   registerTokenWithZebiloPlugin,
   showBrowserNotification,
 } from '../lib/pushNotifications';
+import {
+  type BackgroundMonitorSettings,
+  type PollIntervalMinutes,
+  hasNativeBackgroundBridge,
+  isIgnoringBatteryOptimizations,
+  openAppDetailsSettings,
+  openAppNotificationSettings,
+  playOrderAlertChime,
+  requestIgnoreBatteryOptimizations,
+} from '../lib/backgroundMonitor';
 
 interface SettingsViewProps {
   connection: StoreConnection;
   currency: CurrencyUnit;
   darkMode: boolean;
   syncing: boolean;
+  bgSettings: BackgroundMonitorSettings;
+  onBgSettingsChange: (next: BackgroundMonitorSettings) => void;
   onCurrencyChange: (unit: CurrencyUnit) => void;
   onToggleDarkMode: () => void;
   onTestConnection: (config: { siteUrl: string; consumerKey: string; consumerSecret: string }) => Promise<void>;
@@ -50,6 +64,8 @@ export function SettingsView({
   currency,
   darkMode,
   syncing,
+  bgSettings,
+  onBgSettingsChange,
   onCurrencyChange,
   onToggleDarkMode,
   onTestConnection,
@@ -69,11 +85,25 @@ export function SettingsView({
   const [formError, setFormError] = useState('');
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [showPhpSnippet, setShowPhpSnippet] = useState(false);
+  const [showConnectionForm, setShowConnectionForm] = useState(
+    connection.mode !== 'live',
+  );
   const [registeringPush, setRegisteringPush] = useState(false);
+  const [batteryExempt, setBatteryExempt] = useState<boolean | null>(() =>
+    isIgnoringBatteryOptimizations(),
+  );
+
+  const isServerManaged = Boolean(connection.useServerEnv);
+  const shouldRenderForm = !isServerManaged && (connection.mode !== 'live' || showConnectionForm);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isNative = isNativeAndroidApp();
+  const hasNativeBg = hasNativeBackgroundBridge();
   const savedToken = getSavedFcmToken();
+
+  const refreshBatteryStatus = () => {
+    setBatteryExempt(isIgnoringBatteryOptimizations());
+  };
 
   const validateForm = (): string | null => {
     const urlError = validateStoreUrlClient(siteUrl);
@@ -190,26 +220,38 @@ export function SettingsView({
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            {connection.useServerEnv
-              ? 'اتصال وب به‌صورت خودکار از طریق متغیرهای امن سرور (Secrets) برقرار شده است.'
+            {isServerManaged
+              ? `اتصال خودکار از طریق Secrets سرور برقرار است (${connection.siteUrl})${connection.lastSyncedAt ? ` · آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}` : ''}`
               : connection.lastSyncedAt
                 ? `آخرین همگام‌سازی: ${formatJalaliFull(connection.lastSyncedAt)}`
                 : 'برای دریافت سفارش‌های واقعی سایت، اطلاعات REST API ووکامرس را وارد کنید.'}
           </p>
         </div>
 
-        {connection.mode === 'live' && (
-          <button
-            type="button"
-            onClick={onSwitchToDemo}
-            className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap self-start sm:self-auto cursor-pointer"
-          >
-            بازگشت به حالت دمو
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {!isServerManaged && connection.mode === 'live' && (
+            <button
+              type="button"
+              onClick={() => setShowConnectionForm((prev) => !prev)}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              {showConnectionForm ? 'بستن فرم اتصال' : 'ویرایش اطلاعات اتصال'}
+            </button>
+          )}
+          {connection.mode === 'live' && !isServerManaged && (
+            <button
+              type="button"
+              onClick={onSwitchToDemo}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              بازگشت به حالت دمو
+            </button>
+          )}
+        </div>
       </section>
 
-      {/* WooCommerce Connection Form */}
+      {/* WooCommerce Connection Form (hidden when managed via server Secrets, collapsible once connected on device) */}
+      {shouldRenderForm && (
       <form
         onSubmit={handleSubmit}
         className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5"
@@ -333,6 +375,7 @@ export function SettingsView({
           </ol>
         </div>
       </form>
+      )}
 
       {/* Push Notifications & Zebilo-Push Integration */}
       <section className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
@@ -371,6 +414,7 @@ export function SettingsView({
           </div>
         </dl>
 
+        {!isServerManaged && (
         <div className="space-y-1.5 max-w-md">
           <label htmlFor="wc-push-secret" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
             هدر X-App-Secret (اختیاری — اگر در افزونه فعال است)
@@ -386,6 +430,7 @@ export function SettingsView({
             className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono-code text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600/35 focus:border-teal-600"
           />
         </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
@@ -441,6 +486,153 @@ export function SettingsView({
             </pre>
           </div>
         )}
+      </section>
+
+      {/* Background Keep-Alive & Battery Optimization */}
+      <section className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="space-y-1">
+            <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <BatteryCharging className="h-4.5 w-4.5 text-teal-600 dark:text-teal-400" aria-hidden="true" />
+              <span>فعال ماندن در پس‌زمینه و پایش خودکار سفارش</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-6">
+              برای اینکه گوشی (به‌ویژه شیائومی و سامسونگ) برنامه را نبندد و اعلان سفارش جدید با تأخیر نیاید، محدودیت باتری را خاموش کنید.
+            </p>
+          </div>
+          {hasNativeBg && (
+            <button
+              type="button"
+              onClick={refreshBatteryStatus}
+              className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 self-start whitespace-nowrap cursor-pointer"
+            >
+              بررسی مجدد وضعیت
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <label className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                پایش خودکار سفارش‌های جدید
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                بررسی دوره‌ای و همگام‌سازی فوری هنگام بازگشت به اپ
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={bgSettings.enabled}
+              onChange={(e) => onBgSettingsChange({ ...bgSettings, enabled: e.target.checked })}
+              className="h-4.5 w-4.5 rounded accent-teal-700 shrink-0"
+            />
+          </label>
+
+          <label className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Volume2 className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" aria-hidden="true" />
+                <span>صدای هشدار سفارش جدید</span>
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                پخش زنگ کوتاه هنگام شناسایی سفارش تازه
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={bgSettings.soundAlert}
+              onChange={(e) => onBgSettingsChange({ ...bgSettings, soundAlert: e.target.checked })}
+              className="h-4.5 w-4.5 rounded accent-teal-700 shrink-0"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 text-xs">
+            <span className="text-slate-600 dark:text-slate-300 font-medium whitespace-nowrap">
+              بازه بررسی خودکار:
+            </span>
+            <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800 self-start">
+              {([1, 3, 5, 15] as PollIntervalMinutes[]).map((mins) => (
+                <button
+                  key={mins}
+                  type="button"
+                  disabled={!bgSettings.enabled}
+                  onClick={() => onBgSettingsChange({ ...bgSettings, intervalMinutes: mins })}
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 ${
+                    bgSettings.intervalMinutes === mins
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {mins.toLocaleString('fa-IR')} دقیقه
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              playOrderAlertChime();
+              onNotify('صدای هشدار سفارش جدید پخش شد.', 'success');
+            }}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 self-start sm:self-auto whitespace-nowrap cursor-pointer"
+          >
+            تست صدا
+          </button>
+        </div>
+
+        {hasNativeBg && (
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3">
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              وضعیت باتری اندروید:{' '}
+              <span
+                className={`font-semibold ${
+                  batteryExempt
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {batteryExempt
+                  ? 'معاف از بهینه‌سازی باتری (فعال در پس‌زمینه)'
+                  : 'محدودشده توسط اندروید (توصیه می‌شود لغو شود)'}
+              </span>
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  requestIgnoreBatteryOptimizations();
+                  window.setTimeout(refreshBatteryStatus, 1500);
+                }}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 dark:bg-teal-600 text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <BatteryCharging className="h-4 w-4" aria-hidden="true" />
+                <span>لغو محدودیت باتری</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openAppNotificationSettings()}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium cursor-pointer"
+              >
+                تنظیمات اعلان گوشی
+              </button>
+              <button
+                type="button"
+                onClick={() => openAppDetailsSettings()}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium cursor-pointer"
+              >
+                اطلاعات برنامه / <span dir="ltr" className="inline-block">Autostart</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-5">
+          نکته: وقتی برنامه کاملاً بسته شود، دریافت اعلان فوری بدون مصرف باتری از طریق <span dir="ltr" className="inline-block font-mono-code">zebilo-push (FCM)</span> انجام می‌شود و این بخش برای همگام‌سازی زنده و پایداری در پس‌زمینه است.
+        </p>
       </section>
 
       {/* Preferences & Android APK Build Guide */}

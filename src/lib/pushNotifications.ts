@@ -196,8 +196,26 @@ export async function initializeNativePushListeners(callbacks: {
   };
 }
 
-export async function showBrowserNotification(title: string, body: string): Promise<boolean> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
+export async function showBrowserNotification(
+  title: string,
+  body: string,
+  orderId = 0,
+): Promise<boolean> {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  const bridge = (window as unknown as {
+    TarazNative?: { showOrderNotification?: (t: string, b: string, id: number) => void };
+  }).TarazNative;
+  if (bridge?.showOrderNotification) {
+    try {
+      bridge.showOrderNotification(title, body, orderId);
+      return true;
+    } catch {
+      // Fall through to browser Notification API
+    }
+  }
+  if (!('Notification' in window)) {
     return false;
   }
   if (Notification.permission === 'default') {
