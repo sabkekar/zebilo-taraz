@@ -75,7 +75,7 @@ if (fs.existsSync(manifestPath)) {
   console.log('Updated AndroidManifest.xml with push notification permissions and channel metadata.');
 }
 
-// 3. Create notification accent color resource
+// 3. Create notification accent color resource & update Capacitor's ic_launcher_background.xml
 const valuesDir = path.join(resDir, 'values');
 fs.mkdirSync(valuesDir, { recursive: true });
 const colorsXmlPath = path.join(valuesDir, 'taraz_colors.xml');
@@ -84,6 +84,15 @@ fs.writeFileSync(
   `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="taraz_notification_color">${ACCENT_COLOR}</color>
+</resources>
+`,
+  'utf8',
+);
+const icBgXmlPath = path.join(valuesDir, 'ic_launcher_background.xml');
+fs.writeFileSync(
+  icBgXmlPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
     <color name="ic_launcher_background">${ACCENT_COLOR}</color>
 </resources>
 `,
