@@ -1,0 +1,159 @@
+name: Build Taraz Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies, test, and build web bundle
+        run: |
+          if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
+          npx tsx --test src/utils/analytics.test.ts
+          npm run build
+
+      - name: Add Capacitor Android platform
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          npm install --no-save --legacy-peer-deps @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7 @capacitor/push-notifications@^7
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            node <<'EOF'
+          const fs = require('node:fs');
+          const raw = (process.env.GOOGLE_SERVICES_JSON || '').trim();
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch (err) {
+            console.error('GOOGLE_SERVICES_JSON secret is not valid JSON:', err && err.message ? err.message : err);
+            process.exit(1);
+          }
+          const clients = Array.isArray(parsed.client) ? parsed.client : [];
+          const pkgNames = clients
+            .map((c) => c && c.client_info && c.client_info.android_client_info && c.client_info.android_client_info.package_name)
+            .filter(Boolean);
+          if (pkgNames.length > 0 && !pkgNames.includes('ir.zabilo.manager')) {
+            console.warn(`::warning::google-services.json package_name (${pkgNames.join(', ')}) does not include ir.zabilo.manager`);
+          }
+          const formatted = JSON.stringify(parsed, null, 2) + '\n';
+          fs.writeFileSync('google-services.json', formatted, 'utf8');
+          fs.writeFileSync('android/app/google-services.json', formatted, 'utf8');
+          console.log('Firebase google-services.json bundled for FCM push notifications.');
+          EOF
+          else
+            echo "::warning::GOOGLE_SERVICES_JSON secret is not configured. APK will build without Firebase FCM background push."
+          fi
+          npx cap sync android
+          node scripts/configure-android.mjs
+
+      - name: Prepare Android Release Signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > android/release-keystore.jks
+            {
+              printf 'TARAZ_KEYSTORE_PATH=%s\n' "$GITHUB_WORKSPACE/android/release-keystore.jks"
+              printf 'TARAZ_KEYSTORE_PASSWORD=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+              printf 'TARAZ_KEY_ALIAS=%s\n' "$ANDROID_KEY_ALIAS"
+              printf 'TARAZ_KEY_PASSWORD=%s\n' "$ANDROID_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set. Generating an ephemeral release keystore for this build."
+            EPHEMERAL_PASS="$(openssl rand -hex 16)"
+            keytool -genkeypair -v \
+              -keystore android/release-keystore.jks \
+              -alias taraz-release \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$EPHEMERAL_PASS" -keypass "$EPHEMERAL_PASS" \
+              -dname "CN=Taraz Manager, O=Zabilo, C=IR"
+            {
+              printf 'TARAZ_KEYSTORE_PATH=%s\n' "$GITHUB_WORKSPACE/android/release-keystore.jks"
+              printf 'TARAZ_KEYSTORE_PASSWORD=%s\n' "$EPHEMERAL_PASS"
+              printf 'TARAZ_KEY_ALIAS=taraz-release\n'
+              printf 'TARAZ_KEY_PASSWORD=%s\n' "$EPHEMERAL_PASS"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('package.json', 'scripts/configure-android.mjs', '.github/workflows/build-android-apk.yml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build Release APK with Gradle
+        working-directory: android
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat <<'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def patchRepos = { repos ->
+              if (repos == null) return
+              repos.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                  def u = repo.url?.toString()
+                  if (u != null && (u.startsWith('https://repo.maven.apache.org/maven2') || u.startsWith('https://repo1.maven.org/maven2'))) {
+                      repo.setUrl(mirrorUrl)
+                  }
+              }
+          }
+          gradle.settingsEvaluated { settings ->
+              patchRepos(settings.pluginManagement.repositories)
+              patchRepos(settings.dependencyResolutionManagement.repositories)
+          }
+          gradle.beforeProject { project ->
+              patchRepos(project.buildscript.repositories)
+              patchRepos(project.repositories)
+          }
+          EOF
+          chmod +x gradlew
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt ${attempt} of 3..."
+            if ./gradlew assembleRelease; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "Gradle build failed after 3 attempts."
+              exit 1
+            fi
+            sleep $((attempt * 20))
+          done
+          test -s app/build/outputs/apk/release/app-release.apk
+
+      - name: Upload Taraz Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: taraz-manager-android-apk
+          path: android/app/build/outputs/apk/release/app-release.apk

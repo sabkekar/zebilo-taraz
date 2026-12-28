@@ -1,0 +1,6 @@
+{
+  "name": "تراز — مدیریت فروشگاه ووکامرس",
+  "description": "اپلیکیشن موبایل‌محور مدیریت سفارش‌ها، موجودی محصولات و گزارش‌های روزانه و مدیریتی فروشگاه وردپرسی و ووکامرسی.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
