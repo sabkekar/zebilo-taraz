@@ -11,7 +11,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! defined( 'TARAZ_DB_VERSION' ) ) {
-	define( 'TARAZ_DB_VERSION', '1.3.0' );
+	define( 'TARAZ_DB_VERSION', '1.4.0' );
 }
 
 /**
@@ -428,6 +428,27 @@ CREATE TABLE {$t_sync_runs} (
 	$audit_idx_err = taraz_db_ensure_index( $t_audit_logs, 'entity_lookup', '`entity_type`, `entity_id`, `created_at`' );
 	if ( $audit_idx_err !== '' ) {
 		$errors[] = $audit_idx_err;
+	}
+
+	// Stage 3 strictly additive, guarded finance schema upgrades (1.3.0 -> 1.4.0).
+	// Preserves all existing financial data and avoids destructive alterations.
+	$finance_extra_cols = array(
+		'reference_code' => 'varchar(100) DEFAULT NULL',
+		'deleted_at'     => 'datetime DEFAULT NULL',
+		'updated_by'     => 'bigint(20) unsigned DEFAULT NULL',
+		'version'        => 'int(10) unsigned NOT NULL DEFAULT 1',
+	);
+	foreach ( array( $t_expenses, $t_misc_income ) as $fin_table ) {
+		foreach ( $finance_extra_cols as $col_name => $col_def ) {
+			$err = taraz_db_ensure_column( $fin_table, $col_name, $col_def );
+			if ( $err !== '' ) {
+				$errors[] = $err;
+			}
+		}
+		$err = taraz_db_ensure_index( $fin_table, 'deleted_at', '`deleted_at`' );
+		if ( $err !== '' ) {
+			$errors[] = $err;
+		}
 	}
 
 	$engines = taraz_db_get_table_engines();

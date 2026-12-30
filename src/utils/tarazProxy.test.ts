@@ -230,3 +230,40 @@ test('Express proxy round-trip blocks 403, forwards X-Idempotency-Key and expect
     upstream.close();
   }
 });
+
+test('matchTarazProxyRoute allows exact Stage 3 /finance routes and methods only', () => {
+  assert.deepEqual(matchTarazProxyRoute('GET', '/finance/summary'), {
+    allowed: true,
+    group: 'finance',
+    method: 'GET',
+    subPath: '/finance/summary',
+  });
+  assert.equal(matchTarazProxyRoute('POST', '/finance/summary').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/finance/expenses').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/expenses').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/expenses/12').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/expenses/12/delete').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/expenses/12/restore').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/finance/expenses/12/history').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/finance/expenses/12').allowed, false);
+  assert.equal(matchTarazProxyRoute('DELETE', '/finance/expenses/12').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/finance/expenses/12/delete').allowed, false);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/expenses/12/history').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/finance/misc-income').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/misc-income').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/misc-income/7').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/misc-income/7/delete').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/misc-income/7/restore').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/finance/misc-income/7/history').allowed, true);
+  assert.equal(matchTarazProxyRoute('DELETE', '/finance/misc-income/7').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/finance/item-costs').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/item-costs').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/finance/orders/101/costs').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/orders/101/costs').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/finance/orders/0/costs').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/finance/unknown').allowed, false);
+});
+

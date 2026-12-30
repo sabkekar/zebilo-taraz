@@ -1251,6 +1251,17 @@ async function startServer() {
       const text = await upstream.text();
       res.status(upstream.status).json(parseTarazUpstreamBody(upstream.status, text));
     } catch (err) {
+      const isTimeout =
+        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      const isFetchFail = err instanceof TypeError;
+      if (isTimeout) {
+        res.status(504).json({ ok: false, error: 'زمان انتظار برای پاسخ سرور وردپرس به پایان رسید. لطفاً دوباره تلاش کنید.' });
+        return;
+      }
+      if (isFetchFail) {
+        res.status(502).json({ ok: false, error: 'ارتباط با سرور وردپرس برقرار نشد. وضعیت اتصال اینترنت یا سایت را بررسی کنید.' });
+        return;
+      }
       const message = err instanceof Error ? err.message : 'خطا در ارتباط با افزونه تراز.';
       res.status(getHttpStatus(err)).json({ ok: false, error: message });
     }

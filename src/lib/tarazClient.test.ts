@@ -2,7 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TarazApiError,
+  createFinanceExpense,
+  createFinanceMiscIncome,
   createOrderIssue,
+  deleteFinanceExpense,
+  fetchFinanceExpenseHistory,
+  fetchFinanceExpenses,
+  fetchFinanceItemCosts,
+  fetchFinanceMiscIncome,
+  fetchFinanceSummary,
+  fetchOrderCosts,
   fetchOrderDetail,
   fetchOrderIssues,
   fetchOrderOpsBoard,
@@ -11,6 +20,9 @@ import {
   isIdempotencyConflictError,
   isRequestInProgressError,
   isVersionConflictError,
+  restoreFinanceExpense,
+  saveOrderCosts,
+  updateFinanceExpense,
   updateOrderIssue,
   updateOrderOps,
 } from '../lib/tarazClient';
@@ -339,3 +351,235 @@ test('tarazClient validates positive integer IDs locally with status 400', async
     return true;
   });
 });
+
+test('tarazClient forwards issue_type filter and never touches WooCommerce order status endpoints during ops workflow', async () => {
+  await withMockFetch(
+    (call) => {
+      if (call.url.startsWith('/api/taraz/order-ops/board')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            storeTimezone: 'Asia/Tehran',
+            serverTime: '2026-12-30T10:00:00+00:00',
+            window: { days: 14, dateFrom: null, dateTo: null },
+            columns: { new: 0, reviewing: 1, preparing: 0, ready: 0, out_for_delivery: 0, delivered: 0, cancelled: 0 },
+            total: 1,
+            items: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url === '/api/taraz/order-ops/501/issues' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            storageEngineMode: 'transactional',
+            issue: sampleIssue,
+            flags: { stockShortage: true, priceChanged: false },
+          }),
+          { status: 200 },
+        );
+      }
+      if (call.url === '/api/taraz/order-ops/issues/17' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            storageEngineMode: 'transactional',
+            issue: { ...sampleIssue, status: 'resolved', resolutionNote: 'تأمین شد', version: 2 },
+            flags: { stockShortage: false, priceChanged: false },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, storageEngineMode: 'transactional', auditWarning: false, ops: sampleOps }),
+        { status: 200 },
+      );
+    },
+    async (calls) => {
+      await fetchOrderOpsBoard(mockConnection, { days: 14, issueType: 'stock_shortage', hasOpenIssue: true });
+      await updateOrderOps(mockConnection, 501, { expectedVersion: 2, opStatus: 'preparing' });
+      await updateOrderOps(mockConnection, 501, { expectedVersion: 3, assigneeUserId: 7 });
+      await updateOrderOps(mockConnection, 501, { expectedVersion: 4, fulfillmentType: 'pickup' });
+      await createOrderIssue(mockConnection, 501, {
+        issueType: 'stock_shortage',
+        severity: 'high',
+        description: 'ناموجودی موقت',
+      });
+      await updateOrderIssue(mockConnection, 17, {
+        expectedVersion: 1,
+        status: 'resolved',
+        resolutionNote: 'تأمین شد',
+      });
+      await updateOrderOps(mockConnection, 501, {
+        expectedVersion: 5,
+        opStatus: 'reviewing',
+        reason: 'نیاز به بررسی مجدد',
+      });
+
+      assert.ok(calls[0].url.includes('issue_type=stock_shortage'));
+      assert.ok(calls[0].url.includes('has_open_issue=1'));
+      assert.equal(calls[6].body?.reason, 'نیاز به بررسی مجدد');
+      for (const call of calls) {
+        assert.ok(
+          call.url.startsWith('/api/taraz/'),
+          `Expected only /api/taraz/* endpoints, got ${call.url}`,
+        );
+      }
+    },
+  );
+});
+
+test('tarazClient maps network errors and timeouts to clean Persian TarazApiError', async () => {
+  const originalFetch = globalThis.fetch;
+  setAuthSessionToken('tzweb_test_token_1234567890');
+  try {
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+
+    await assert.rejects(() => fetchOrderOpsBoard(mockConnection, { days: 14 }), (err: unknown) => {
+      assert.ok(err instanceof TarazApiError);
+      assert.equal(err.status, 0);
+      assert.equal(err.code, 'network_error');
+      assert.ok(!err.message.includes('Failed to fetch'));
+      return true;
+    });
+
+    globalThis.fetch = (async () => {
+      const abortErr = new Error('The operation was aborted.');
+      abortErr.name = 'TimeoutError';
+      throw abortErr;
+    }) as typeof fetch;
+
+    await assert.rejects(() => fetchOrderDetail(mockConnection, 501), (err: unknown) => {
+      assert.ok(err instanceof TarazApiError);
+      assert.equal(err.status, 504);
+      assert.equal(err.code, 'timeout');
+      assert.ok(!err.message.includes('aborted'));
+      return true;
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    setAuthSessionToken(null);
+  }
+});
+
+test('tarazClient detects 409 version_conflict even when server omits currentOps/currentIssue', async () => {
+  let step = 0;
+  await withMockFetch(
+    () => {
+      step += 1;
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'version_conflict',
+          error: step === 1 ? 'تعارض نسخه بدون currentOps' : 'تعارض نسخه بدون currentIssue',
+        }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+    async () => {
+      await assert.rejects(
+        () => updateOrderOps(mockConnection, 501, { expectedVersion: 1, opStatus: 'ready' }),
+        (err: unknown) => {
+          assert.equal(isVersionConflictError(err), true);
+          assert.equal((err as TarazApiError).currentOps, undefined);
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => updateOrderIssue(mockConnection, 17, { expectedVersion: 1, status: 'investigating' }),
+        (err: unknown) => {
+          assert.equal(isVersionConflictError(err), true);
+          assert.equal((err as TarazApiError).currentIssue, undefined);
+          return true;
+        },
+      );
+    },
+  );
+});
+
+test('tarazClient supports Stage 3 finance endpoints, idempotency, 403 RBAC, and 409 conflicts', async () => {
+  let step = 0;
+  await withMockFetch(
+    (call) => {
+      step += 1;
+      if (call.url.startsWith('/api/taraz/finance/expenses/9') && call.method === 'POST' && step === 9) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'version_conflict', error: 'نسخه هزینه تغییر کرده است.' }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url === '/api/taraz/finance/expenses' && call.method === 'POST' && call.body?.category === 'payroll') {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'forbidden', error: 'ثبت حقوق فقط برای مالک مجاز است.' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ ok: true, expenses: [], items: [], itemCosts: [], orderExtraCosts: {}, history: [] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+    async (calls) => {
+      await fetchFinanceSummary(mockConnection, '2026-05-01', '2026-05-10');
+      await fetchFinanceExpenses(mockConnection, { category: 'advertising', includeDeleted: true });
+      await createFinanceExpense(
+        mockConnection,
+        { title: 'تبلیغات', amount: 100000, expenseDate: '2026-05-10', category: 'advertising' },
+        'exp_custom_key_1',
+      );
+      await fetchFinanceExpenseHistory(mockConnection, 9);
+      await deleteFinanceExpense(mockConnection, 9, 1);
+      await restoreFinanceExpense(mockConnection, 9, 2);
+      await fetchFinanceMiscIncome(mockConnection, { category: 'side_income' });
+      await createFinanceMiscIncome(mockConnection, {
+        title: 'درآمد جانبی',
+        amount: 50000,
+        incomeDate: '2026-05-10',
+        category: 'side_income',
+      });
+      await assert.rejects(
+        () => updateFinanceExpense(mockConnection, 9, { expectedVersion: 1, title: 'تغییر' }),
+        (err: unknown) => {
+          assert.equal(isVersionConflictError(err), true);
+          return true;
+        },
+      );
+      await assert.rejects(
+        () =>
+          createFinanceExpense(mockConnection, {
+            title: 'حقوق',
+            amount: 5000000,
+            expenseDate: '2026-05-10',
+            category: 'payroll',
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof TarazApiError);
+          assert.equal(err.status, 403);
+          return true;
+        },
+      );
+      await fetchFinanceItemCosts(mockConnection, [101, 102]);
+      await fetchOrderCosts(mockConnection, 101);
+      await saveOrderCosts(mockConnection, 101, {
+        items: [{ productId: 10, quantity: 2, unitPurchaseCost: 120000 }],
+        packagingCost: 10000,
+      });
+
+      assert.equal(calls[0].url, '/api/taraz/finance/summary?date_from=2026-05-01&date_to=2026-05-10');
+      assert.ok(calls[1].url.includes('category=advertising'));
+      assert.ok(calls[1].url.includes('include_deleted=1'));
+      assert.equal(calls[2].headers['X-Idempotency-Key'], 'exp_custom_key_1');
+      assert.equal(calls[3].url, '/api/taraz/finance/expenses/9/history');
+      assert.equal(calls[4].url, '/api/taraz/finance/expenses/9/delete');
+      assert.equal(calls[5].url, '/api/taraz/finance/expenses/9/restore');
+      assert.equal(calls[10].url, '/api/taraz/finance/item-costs?order_ids=101%2C102');
+      assert.equal(calls[11].url, '/api/taraz/finance/orders/101/costs');
+      assert.equal(calls[12].method, 'POST');
+    },
+  );
+});
+
+

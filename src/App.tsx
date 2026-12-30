@@ -14,14 +14,34 @@ import {
 import type {
   CurrencyUnit,
   DateRangeKey,
+  ExpenseCategory,
+  FinanceExpense,
+  FinanceHistoryEntry,
+  FinanceMiscIncome,
+  MiscIncomeCategory,
   NavTab,
   Order,
+  OrderExtraCosts,
+  OrderFulfillmentType,
+  OrderIssue,
+  OrderIssueSeverity,
+  OrderIssueStatus,
+  OrderIssueType,
+  OrderItemCostRecord,
+  OrderOpStatus,
+  OrderOps,
+  OrderOpsBoardItem,
+  OrderOpsHistoryEntry,
   OrderStatus,
   Product,
   StoreConnection,
   StorePagination,
+  TaskItem,
+  TaskPriority,
+  TaskStaffMember,
 } from './types';
 import { DEMO_PRODUCTS, STORE_OWNER_AVATAR, generateDemoOrders } from './data/demoData';
+import { buildDemoFinanceDataset } from './data/demoFinance';
 import {
   buildCategoryBreakdown,
   buildCityBreakdown,
@@ -43,11 +63,62 @@ import {
 } from './utils/currency';
 import { OverviewView } from './components/OverviewView';
 import { TasksView } from './components/TasksView';
-import { OrdersView } from './components/OrdersView';
+import { OrdersView, type OrderViewMode } from './components/OrdersView';
+import {
+  DEFAULT_ORDER_OPS_BOARD_FILTERS,
+  type OrderOpsBoardFilters,
+} from './components/OrderOpsBoard';
 import { ReportsView } from './components/ReportsView';
+import { FinanceWorkspace } from './components/FinanceWorkspace';
 import { ProductsView } from './components/ProductsView';
 import { SettingsView } from './components/SettingsView';
-import { OrderDetailSheet } from './components/OrderDetailSheet';
+import {
+  OrderDetailSheet,
+  type IssueConflictState,
+  type OpsConflictState,
+  type OrderDetailTab,
+} from './components/OrderDetailSheet';
+import {
+  ORDER_FULFILLMENT_LABELS,
+  ORDER_ISSUE_STATUS_LABELS,
+  ORDER_ISSUE_TYPE_LABELS,
+  ORDER_OP_STATUS_LABELS,
+  buildDemoOrderOpsDataset,
+  canChangeFulfillmentType,
+  computeOrderOpsSla,
+  validateIssueUpdate,
+  validateOrderOpTransition,
+} from './utils/orderOps';
+import { computeOrderProfit } from './utils/finance';
+import {
+  canUseTarazBackend,
+  createFinanceExpense,
+  createFinanceMiscIncome,
+  createOrderIssue,
+  createTask,
+  deleteFinanceExpense,
+  deleteFinanceMiscIncome,
+  fetchFinanceExpenseHistory,
+  fetchFinanceExpenses,
+  fetchFinanceItemCosts,
+  fetchFinanceMiscIncome,
+  fetchFinanceMiscIncomeHistory,
+  fetchOrderDetail,
+  fetchOrderIssues,
+  fetchOrderOpsBoard,
+  fetchOrderOpsHistory,
+  fetchTasksList,
+  fetchTasksMeta,
+  isTarazApiError,
+  isVersionConflictError,
+  restoreFinanceExpense,
+  restoreFinanceMiscIncome,
+  saveOrderCosts,
+  updateFinanceExpense,
+  updateFinanceMiscIncome,
+  updateOrderIssue,
+  updateOrderOps,
+} from './lib/tarazClient';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
   getSavedFcmToken,
@@ -80,11 +151,11 @@ const STORAGE_THEME_KEY = 'taraz_theme';
 const STORAGE_CURRENCY_KEY = 'taraz_currency';
 const STORAGE_CONN_KEY = 'taraz_woo_connection';
 
-const NAV_ITEMS: { key: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
+const NAV_ITEMS: { key: NavTab; label: string; mobileLabel?: string; icon: typeof LayoutDashboard }[] = [
   { key: 'overview', label: 'نمای کلی', icon: LayoutDashboard },
   { key: 'tasks', label: 'وظایف', icon: CheckSquare },
   { key: 'orders', label: 'سفارش‌ها', icon: ShoppingBag },
-  { key: 'reports', label: 'گزارش‌ها', icon: BarChart3 },
+  { key: 'reports', label: 'مالی و گزارش‌ها', mobileLabel: 'مالی', icon: BarChart3 },
   { key: 'products', label: 'محصولات', icon: Package },
   { key: 'settings', label: 'تنظیمات', icon: Settings },
 ];
@@ -116,7 +187,9 @@ export default function App() {
   const [range, setRange] = useState<DateRangeKey>('30d');
   const [orderStatusFilter, setOrderStatusFilter] = useState<OrderStatus | 'all'>('all');
   const [orderSearchQuery, setOrderSearchQuery] = useState('');
+  const [orderViewMode, setOrderViewMode] = useState<OrderViewMode>('list');
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
+  const [selectedOrderInitialTab, setSelectedOrderInitialTab] = useState<OrderDetailTab>('summary');
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -157,6 +230,77 @@ export default function App() {
   const connectionRef = useRef<StoreConnection>(connection);
   const syncingRef = useRef<boolean>(false);
 
+  // Stage 2.2.ت: Order Operations Board & Detail state (single initial demo build)
+  const initialDemoOpsRef = useRef<ReturnType<typeof buildDemoOrderOpsDataset> | null>(null);
+  if (initialDemoOpsRef.current === null) {
+    initialDemoOpsRef.current = buildDemoOrderOpsDataset(orders);
+  }
+  const [opsWindowDays, setOpsWindowDays] = useState<number>(14);
+  const [opsBoardFilters, setOpsBoardFilters] = useState<OrderOpsBoardFilters>(
+    DEFAULT_ORDER_OPS_BOARD_FILTERS,
+  );
+  const [opsBoardItems, setOpsBoardItems] = useState<OrderOpsBoardItem[]>(
+    () => initialDemoOpsRef.current!.items,
+  );
+  const [opsStaff, setOpsStaff] = useState<TaskStaffMember[]>(
+    () => initialDemoOpsRef.current!.staff,
+  );
+  const [opsIssuesByOrder, setOpsIssuesByOrder] = useState<Record<number, OrderIssue[]>>(
+    () => initialDemoOpsRef.current!.issuesByOrder,
+  );
+  const [opsHistoryByOrder, setOpsHistoryByOrder] = useState<Record<number, OrderOpsHistoryEntry[]>>(
+    () => initialDemoOpsRef.current!.historyByOrder,
+  );
+  const [opsTasksByOrder, setOpsTasksByOrder] = useState<Record<number, TaskItem[]>>(
+    () => initialDemoOpsRef.current!.tasksByOrder,
+  );
+  const [opsBoardLoading, setOpsBoardLoading] = useState(false);
+  const [opsBoardError, setOpsBoardError] = useState<string | null>(null);
+  const [opsDetailLoading, setOpsDetailLoading] = useState(false);
+  const [opsDetailError, setOpsDetailError] = useState<string | null>(null);
+  const [opsBusyOrderIds, setOpsBusyOrderIds] = useState<Set<number>>(() => new Set());
+  const [savingIssueId, setSavingIssueId] = useState<number | null>(null);
+  const [creatingIssue, setCreatingIssue] = useState(false);
+  const [creatingTaskForIssueId, setCreatingTaskForIssueId] = useState<number | null>(null);
+  const [opsConflict, setOpsConflict] = useState<OpsConflictState | null>(null);
+  const [issueConflict, setIssueConflict] = useState<IssueConflictState | null>(null);
+  const demoIssueSeqRef = useRef<number>(500);
+  const demoHistorySeqRef = useRef<number>(5000);
+  const demoTaskSeqRef = useRef<number>(-1000);
+
+  // Stage 3: Financial Management & Profit Calculation state
+  const initialDemoFinanceRef = useRef<ReturnType<typeof buildDemoFinanceDataset> | null>(null);
+  if (initialDemoFinanceRef.current === null) {
+    initialDemoFinanceRef.current = buildDemoFinanceDataset(orders);
+  }
+  const [financeExpenses, setFinanceExpenses] = useState<FinanceExpense[]>(
+    () => initialDemoFinanceRef.current!.expenses,
+  );
+  const [financeMiscIncome, setFinanceMiscIncome] = useState<FinanceMiscIncome[]>(
+    () => initialDemoFinanceRef.current!.miscIncome,
+  );
+  const [financeItemCosts, setFinanceItemCosts] = useState<OrderItemCostRecord[]>(
+    () => initialDemoFinanceRef.current!.itemCosts,
+  );
+  const [financeExtraCosts, setFinanceExtraCosts] = useState<Record<number, OrderExtraCosts>>(
+    () => initialDemoFinanceRef.current!.extraCostsMap,
+  );
+  const [financeExpHistory, setFinanceExpHistory] = useState<Record<number, FinanceHistoryEntry[]>>(
+    () => initialDemoFinanceRef.current!.historyByExpense,
+  );
+  const [financeIncHistory, setFinanceIncHistory] = useState<Record<number, FinanceHistoryEntry[]>>(
+    () => initialDemoFinanceRef.current!.historyByIncome,
+  );
+  const [financeLoading, setFinanceLoading] = useState(false);
+  const [financeSaving, setFinanceSaving] = useState(false);
+  const demoExpenseSeqRef = useRef<number>(900);
+  const demoIncomeSeqRef = useRef<number>(900);
+  const demoFinanceHistSeqRef = useRef<number>(9000);
+
+  const isLiveOpsBackend = canUseTarazBackend(connection);
+  const isFinanceOwner = connection.mode !== 'live' || connection.wpUser?.role !== 'manager';
+  const currentUserId = connection.wpUser?.id ?? 1;
+  const currentUserName = connection.wpUser?.displayName ?? 'احمد پوررستمی';
   const isOnline = useOnlineStatus();
 
   useEffect(() => {
@@ -382,7 +526,9 @@ export default function App() {
   // Lazy-load order notes only when opening an order sheet (eliminates N+1 DB queries).
   useEffect(() => {
     if (selectedOrderId === null || connection.mode !== 'live') return;
-    const target = orders.find((o) => o.id === selectedOrderId);
+    const target =
+      orders.find((o) => o.id === selectedOrderId) ??
+      opsBoardItems.find((i) => i.order.id === selectedOrderId)?.order;
     if (!target || target.notesLoaded) return;
 
     let cancelled = false;
@@ -400,6 +546,13 @@ export default function App() {
         if (cancelled) return;
         setOrders((prev) =>
           prev.map((o) => (o.id === selectedOrderId ? { ...o, notes, notesLoaded: true } : o)),
+        );
+        setOpsBoardItems((prev) =>
+          prev.map((i) =>
+            i.order.id === selectedOrderId
+              ? { ...i, order: { ...i.order, notes, notesLoaded: true } }
+              : i,
+          ),
         );
       })
       .catch(() => {
@@ -506,11 +659,15 @@ export default function App() {
   const handleWpLogout = async () => {
     await wpLogoutSession(connection.siteUrl);
     knownOrderIdsRef.current = null;
+    const freshOrders = generateDemoOrders();
     setPagination(null);
     setConnection(DEFAULT_CONNECTION);
-    setOrders(generateDemoOrders());
+    setOrders(freshOrders);
     setProducts(DEMO_PRODUCTS);
     setSelectedOrderId(null);
+    setOpsBoardFilters(DEFAULT_ORDER_OPS_BOARD_FILTERS);
+    initDemoOpsState(freshOrders);
+    initDemoFinanceState(freshOrders);
     notify('خروج امن انجام شد و نشست شما باطل گردید.', 'success');
   };
 
@@ -566,11 +723,15 @@ export default function App() {
     if (connection.mode === 'live' && !isWpPluginMode()) {
       void wpLogoutSession(connection.siteUrl);
     }
+    const freshOrders = generateDemoOrders();
     setPagination(null);
     setConnection(DEFAULT_CONNECTION);
-    setOrders(generateDemoOrders());
+    setOrders(freshOrders);
     setProducts(DEMO_PRODUCTS);
     setSelectedOrderId(null);
+    setOpsBoardFilters(DEFAULT_ORDER_OPS_BOARD_FILTERS);
+    initDemoOpsState(freshOrders);
+    initDemoFinanceState(freshOrders);
     notify('داده‌های نمونه فروشگاه فعال شد.', 'success');
   };
 
@@ -590,6 +751,11 @@ export default function App() {
       }
       setOrders((prev) =>
         prev.map((order) => (order.id === orderId ? { ...order, status } : order)),
+      );
+      setOpsBoardItems((prev) =>
+        prev.map((item) =>
+          item.order.id === orderId ? { ...item, order: { ...item.order, status } } : item,
+        ),
       );
       notify('وضعیت سفارش با موفقیت به‌روزرسانی شد.', 'success');
     } catch (err) {
@@ -613,22 +779,33 @@ export default function App() {
           { orderId, note, customerNote },
         );
       }
+      const newNote = {
+        id: `note-${Date.now()}`,
+        text: note,
+        createdAt: new Date().toISOString(),
+        customerNote,
+      };
       setOrders((prev) =>
         prev.map((order) =>
           order.id === orderId
             ? {
                 ...order,
-                notes: [
-                  {
-                    id: `note-${Date.now()}`,
-                    text: note,
-                    createdAt: new Date().toISOString(),
-                    customerNote,
-                  },
-                  ...order.notes,
-                ],
+                notes: [newNote, ...order.notes],
               }
             : order,
+        ),
+      );
+      setOpsBoardItems((prev) =>
+        prev.map((item) =>
+          item.order.id === orderId
+            ? {
+                ...item,
+                order: {
+                  ...item.order,
+                  notes: [newNote, ...item.order.notes],
+                },
+              }
+            : item,
         ),
       );
       notify(customerNote ? 'یادداشت ثبت و برای مشتری ارسال شد.' : 'یادداشت داخلی سفارش ثبت شد.', 'success');
@@ -636,6 +813,642 @@ export default function App() {
       notify(err instanceof Error ? err.message : 'خطا در ثبت یادداشت.', 'error');
     } finally {
       setSavingOrder(false);
+    }
+  };
+
+  // --- Stage 2.2.ت: Order Operations Board & Issues Helpers ---
+  const initDemoOpsState = (sourceOrders: Order[]) => {
+    const demo = buildDemoOrderOpsDataset(sourceOrders);
+    setOpsBoardItems(demo.items);
+    setOpsStaff(demo.staff);
+    setOpsIssuesByOrder(demo.issuesByOrder);
+    setOpsHistoryByOrder(demo.historyByOrder);
+    setOpsTasksByOrder(demo.tasksByOrder);
+    setOpsBoardError(null);
+    setOpsDetailError(null);
+    setOpsConflict(null);
+    setIssueConflict(null);
+  };
+
+  const loadLiveOpsBoard = async (
+    conn: StoreConnection,
+    days = opsWindowDays,
+    issueType: OrderOpsBoardFilters['issueType'] = opsBoardFilters.issueType,
+  ) => {
+    setOpsBoardLoading(true);
+    setOpsBoardError(null);
+    try {
+      const [boardRes, metaRes] = await Promise.all([
+        fetchOrderOpsBoard(conn, {
+          days,
+          issueType: issueType !== 'all' ? issueType : undefined,
+        }),
+        fetchTasksMeta(conn).catch(() => null),
+      ]);
+      setOpsBoardItems(Array.isArray(boardRes.items) ? boardRes.items : []);
+      if (metaRes?.staff) {
+        setOpsStaff(metaRes.staff);
+      }
+    } catch (err) {
+      const message =
+        isTarazApiError(err) && err.status === 404
+          ? 'مسیرهای عملیات سفارش‌ها روی سرور یافت نشد. از نصب و فعال بودن افزونه تراز نسخه ۱.۳ روی وردپرس مطمئن شوید.'
+          : err instanceof Error
+            ? err.message
+            : 'خطا در دریافت برد عملیات سفارش‌ها.';
+      setOpsBoardError(message);
+    } finally {
+      setOpsBoardLoading(false);
+    }
+  };
+
+  const loadLiveOrderOpsDetails = async (conn: StoreConnection, orderId: number) => {
+    setOpsDetailLoading(true);
+    setOpsDetailError(null);
+    try {
+      const [detailSettled, issuesSettled, historySettled, tasksSettled] = await Promise.allSettled([
+        fetchOrderDetail(conn, orderId),
+        fetchOrderIssues(conn, orderId),
+        fetchOrderOpsHistory(conn, orderId),
+        fetchTasksList(conn, { linkedOrderId: orderId, perPage: 50 }),
+      ]);
+
+      if (detailSettled.status === 'fulfilled' && detailSettled.value?.ops) {
+        const detailRes = detailSettled.value;
+        setOpsBoardItems((prev) => {
+          const exists = prev.some((i) => i.order.id === orderId);
+          if (exists) {
+            return prev.map((i) =>
+              i.order.id === orderId
+                ? { order: detailRes.order ?? i.order, ops: detailRes.ops }
+                : i,
+            );
+          }
+          return [{ order: detailRes.order, ops: detailRes.ops }, ...prev];
+        });
+      }
+      if (issuesSettled.status === 'fulfilled' && issuesSettled.value?.issues) {
+        setOpsIssuesByOrder((prev) => ({ ...prev, [orderId]: issuesSettled.value.issues }));
+      }
+      if (historySettled.status === 'fulfilled' && historySettled.value?.history) {
+        setOpsHistoryByOrder((prev) => ({ ...prev, [orderId]: historySettled.value.history }));
+      }
+      if (tasksSettled.status === 'fulfilled' && tasksSettled.value?.tasks) {
+        setOpsTasksByOrder((prev) => ({ ...prev, [orderId]: tasksSettled.value.tasks }));
+      }
+
+      const firstError =
+        detailSettled.status === 'rejected'
+          ? detailSettled.reason
+          : issuesSettled.status === 'rejected'
+            ? issuesSettled.reason
+            : historySettled.status === 'rejected'
+              ? historySettled.reason
+              : null;
+
+      if (firstError) {
+        const message =
+          isTarazApiError(firstError) && firstError.status === 404
+            ? 'اطلاعات عملیات این سفارش روی سرور یافت نشد (نسخه افزونه وردپرس را بررسی کنید).'
+            : firstError instanceof Error
+              ? firstError.message
+              : 'خطا در دریافت جزئیات عملیات سفارش.';
+        setOpsDetailError(message);
+      }
+    } finally {
+      setOpsDetailLoading(false);
+    }
+  };
+
+  // Load board when switching to Operations Board or changing window / server issueType filter
+  useEffect(() => {
+    if (isLiveOpsBackend) {
+      if (orderViewMode === 'board' || selectedOrderId !== null) {
+        void loadLiveOpsBoard(connection, opsWindowDays, opsBoardFilters.issueType);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLiveOpsBackend, orderViewMode, opsWindowDays, opsBoardFilters.issueType]);
+
+  // Keep demo ops dataset initialized if orders list resets in demo mode
+  useEffect(() => {
+    if (!isLiveOpsBackend && connection.mode === 'demo' && opsBoardItems.length === 0 && orders.length > 0) {
+      initDemoOpsState(orders);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLiveOpsBackend, connection.mode, orders.length]);
+
+  // Load live order ops detail/issues/history/linkedTasks whenever OrderDetailSheet opens
+  useEffect(() => {
+    if (selectedOrderId === null || !isLiveOpsBackend) return;
+    void loadLiveOrderOpsDetails(connection, selectedOrderId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedOrderId, isLiveOpsBackend]);
+
+  const setOrderBusy = (orderId: number, busy: boolean) => {
+    setOpsBusyOrderIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(orderId);
+      else next.delete(orderId);
+      return next;
+    });
+  };
+
+  const applyServerOps = (orderId: number, serverOps: OrderOps) => {
+    setOpsBoardItems((prev) =>
+      prev.map((item) => (item.order.id === orderId ? { ...item, ops: serverOps } : item)),
+    );
+    setOpsConflict((prev) => (prev && prev.orderId === orderId ? null : prev));
+  };
+
+  const appendDemoHistory = (
+    orderId: number,
+    eventType: string,
+    message: string,
+    severity: 'info' | 'warning' | 'error' = 'info',
+  ) => {
+    const entry: OrderOpsHistoryEntry = {
+      id: demoHistorySeqRef.current++,
+      eventType,
+      severity,
+      actorId: connection.wpUser?.id ?? 1,
+      actorName: connection.wpUser?.displayName ?? 'احمد پوررستمی',
+      message,
+      context: null,
+      createdAt: new Date().toISOString(),
+    };
+    setOpsHistoryByOrder((prev) => ({
+      ...prev,
+      [orderId]: [entry, ...(prev[orderId] ?? [])],
+    }));
+  };
+
+  const handleUpdateOrderOps = async (
+    orderId: number,
+    patch: {
+      opStatus?: OrderOpStatus;
+      fulfillmentType?: OrderFulfillmentType;
+      assigneeUserId?: number | null;
+      notes?: string;
+      reason?: string;
+      cancelReason?: string;
+    },
+  ): Promise<boolean> => {
+    const currentItem = opsBoardItems.find((i) => i.order.id === orderId);
+    const currentOps = currentItem?.ops ?? null;
+    if (!currentOps) return false;
+
+    // Client-side validation mirroring server rules
+    if (patch.opStatus && patch.opStatus !== currentOps.opStatus) {
+      const check = validateOrderOpTransition(
+        currentOps.opStatus,
+        patch.opStatus,
+        patch.fulfillmentType ?? currentOps.fulfillmentType,
+        patch.reason ?? '',
+      );
+      if (!check.ok) {
+        notify(check.error, 'error');
+        return false;
+      }
+    }
+    if (patch.fulfillmentType && patch.fulfillmentType !== currentOps.fulfillmentType) {
+      const check = canChangeFulfillmentType(currentOps.opStatus, patch.fulfillmentType);
+      if (!check.ok) {
+        notify(check.error, 'error');
+        return false;
+      }
+    }
+
+    setOrderBusy(orderId, true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await updateOrderOps(connection, orderId, {
+          expectedVersion: currentOps.version,
+          ...patch,
+        });
+        applyServerOps(orderId, res.ops);
+        void fetchOrderOpsHistory(connection, orderId)
+          .then((h) => setOpsHistoryByOrder((prev) => ({ ...prev, [orderId]: h.history })))
+          .catch(() => undefined);
+        notify('اطلاعات عملیات سفارش با موفقیت ذخیره شد.', 'success');
+        return true;
+      }
+
+      // Demo mode local mutation preserving write-once milestone timestamps
+      const nowIso = new Date().toISOString();
+      const nextStatus = patch.opStatus ?? currentOps.opStatus;
+      const nextFulfillment = patch.fulfillmentType ?? currentOps.fulfillmentType;
+      const nextAssigneeId =
+        patch.assigneeUserId !== undefined ? patch.assigneeUserId : currentOps.assigneeUserId;
+      const nextAssigneeName =
+        nextAssigneeId === null
+          ? null
+          : opsStaff.find((s) => s.id === nextAssigneeId)?.displayName ?? currentOps.assigneeName;
+      const stageChanged = nextStatus !== currentOps.opStatus;
+      const stageEnteredAt = stageChanged ? nowIso : currentOps.stageEnteredAt;
+      const sla = computeOrderOpsSla(nextStatus, nextFulfillment, stageEnteredAt, Date.now());
+
+      const updatedOps: OrderOps = {
+        ...currentOps,
+        opStatus: nextStatus,
+        fulfillmentType: nextFulfillment,
+        assigneeUserId: nextAssigneeId,
+        assigneeName: nextAssigneeName,
+        notes: patch.notes !== undefined ? patch.notes : currentOps.notes,
+        cancelReason:
+          nextStatus === 'cancelled' && patch.cancelReason !== undefined
+            ? patch.cancelReason
+            : currentOps.cancelReason,
+        opStartedAt:
+          currentOps.opStartedAt ?? (nextStatus !== 'new' ? nowIso : null),
+        opReadyAt:
+          currentOps.opReadyAt ?? (nextStatus === 'ready' ? nowIso : null),
+        opOutForDeliveryAt:
+          currentOps.opOutForDeliveryAt ??
+          (nextFulfillment === 'delivery' && nextStatus === 'out_for_delivery' ? nowIso : null),
+        opDeliveredAt:
+          currentOps.opDeliveredAt ?? (nextStatus === 'delivered' ? nowIso : null),
+        opCancelledAt:
+          currentOps.opCancelledAt ?? (nextStatus === 'cancelled' ? nowIso : null),
+        statusChangedAt: stageChanged ? nowIso : currentOps.statusChangedAt,
+        stageEnteredAt,
+        stageElapsedMinutes: sla.stageElapsedMinutes,
+        alertLevel: sla.alertLevel,
+        alertThresholds: sla.alertThresholds,
+        version: currentOps.version + 1,
+        updatedAt: nowIso,
+      };
+
+      setOpsBoardItems((prev) =>
+        prev.map((item) => (item.order.id === orderId ? { ...item, ops: updatedOps } : item)),
+      );
+
+      if (stageChanged) {
+        const reasonSuffix = patch.reason ? ` — دلیل: ${patch.reason}` : '';
+        appendDemoHistory(
+          orderId,
+          'order_op_status_changed',
+          `مرحله داخلی از «${ORDER_OP_STATUS_LABELS[currentOps.opStatus]}» به «${ORDER_OP_STATUS_LABELS[nextStatus]}» تغییر یافت.${reasonSuffix}`,
+          nextStatus === 'cancelled' ? 'warning' : 'info',
+        );
+      } else if (patch.assigneeUserId !== undefined) {
+        appendDemoHistory(
+          orderId,
+          'order_assignee_changed',
+          `مسئول سفارش به «${nextAssigneeName || 'بدون مسئول'}» تغییر یافت.`,
+        );
+      } else if (patch.fulfillmentType !== undefined) {
+        appendDemoHistory(
+          orderId,
+          'order_fulfillment_changed',
+          `روش تحویل به «${ORDER_FULFILLMENT_LABELS[nextFulfillment]}» تغییر یافت.`,
+        );
+      } else if (patch.notes !== undefined) {
+        appendDemoHistory(orderId, 'order_ops_notes_updated', 'یادداشت داخلی عملیات به‌روزرسانی شد.');
+      }
+
+      notify('اطلاعات عملیات سفارش با موفقیت ذخیره شد.', 'success');
+      return true;
+    } catch (err) {
+      if (isVersionConflictError(err)) {
+        if (err.currentOps) {
+          setOpsConflict({
+            orderId,
+            message: err.message,
+            currentOps: err.currentOps,
+          });
+        } else if (isLiveOpsBackend) {
+          void loadLiveOrderOpsDetails(connection, orderId);
+          if (orderViewMode === 'board') {
+            void loadLiveOpsBoard(connection, opsWindowDays, opsBoardFilters.issueType);
+          }
+        }
+      }
+      notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی عملیات سفارش.', 'error');
+      return false;
+    } finally {
+      setOrderBusy(orderId, false);
+    }
+  };
+
+  const handleTransitionOrder = async (
+    orderId: number,
+    nextStatus: OrderOpStatus,
+    options?: { reason?: string; cancelReason?: string },
+  ): Promise<boolean> => {
+    return handleUpdateOrderOps(orderId, {
+      opStatus: nextStatus,
+      reason: options?.reason,
+      cancelReason: options?.cancelReason,
+    });
+  };
+
+  const handleCreateOrderIssue = async (
+    orderId: number,
+    payload: { issueType: OrderIssueType; severity: OrderIssueSeverity; description: string },
+  ): Promise<boolean> => {
+    setCreatingIssue(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await createOrderIssue(connection, orderId, payload);
+        const existingIssues = opsIssuesByOrder[orderId];
+        const nextList = [res.issue, ...(existingIssues ?? [])];
+        const nextOpenCount = existingIssues
+          ? nextList.filter((i) => i.status === 'open' || i.status === 'investigating').length
+          : null;
+        setOpsIssuesByOrder((prev) => ({
+          ...prev,
+          [orderId]: [res.issue, ...(prev[orderId] ?? [])],
+        }));
+        setOpsBoardItems((prev) =>
+          prev.map((item) =>
+            item.order.id === orderId
+              ? {
+                  ...item,
+                  ops: {
+                    ...item.ops,
+                    openIssueCount:
+                      nextOpenCount !== null ? nextOpenCount : item.ops.openIssueCount + 1,
+                    stockShortage: res.flags.stockShortage,
+                    priceChanged: res.flags.priceChanged,
+                  },
+                }
+              : item,
+          ),
+        );
+        void fetchOrderOpsHistory(connection, orderId)
+          .then((h) => setOpsHistoryByOrder((prev) => ({ ...prev, [orderId]: h.history })))
+          .catch(() => undefined);
+        notify('مشکل جدید روی سفارش ثبت شد.', 'success');
+        return true;
+      }
+
+      const nowIso = new Date().toISOString();
+      const newIssue: OrderIssue = {
+        id: demoIssueSeqRef.current++,
+        orderId,
+        issueType: payload.issueType,
+        severity: payload.severity,
+        description: payload.description,
+        status: 'open',
+        resolutionNote: '',
+        createdBy: connection.wpUser?.id ?? 1,
+        createdByName: connection.wpUser?.displayName ?? 'احمد پوررستمی',
+        resolvedBy: null,
+        resolvedByName: null,
+        resolvedAt: null,
+        version: 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const nextList = [newIssue, ...(opsIssuesByOrder[orderId] ?? [])];
+      const openList = nextList.filter((i) => i.status === 'open' || i.status === 'investigating');
+      setOpsIssuesByOrder((prev) => ({ ...prev, [orderId]: nextList }));
+      setOpsBoardItems((prev) =>
+        prev.map((item) =>
+          item.order.id === orderId
+            ? {
+                ...item,
+                ops: {
+                  ...item.ops,
+                  openIssueCount: openList.length,
+                  stockShortage: openList.some((i) => i.issueType === 'stock_shortage'),
+                  priceChanged: openList.some((i) => i.issueType === 'price_change'),
+                },
+              }
+            : item,
+        ),
+      );
+      appendDemoHistory(
+        orderId,
+        'order_issue_created',
+        `مشکل «${ORDER_ISSUE_TYPE_LABELS[payload.issueType]}» ثبت شد.`,
+        'warning',
+      );
+      notify('مشکل جدید روی سفارش ثبت شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت مشکل سفارش.', 'error');
+      return false;
+    } finally {
+      setCreatingIssue(false);
+    }
+  };
+
+  const applyServerIssue = (
+    orderId: number,
+    serverIssue: OrderIssue,
+    serverFlags?: { stockShortage: boolean; priceChanged: boolean },
+  ) => {
+    const existingList = opsIssuesByOrder[orderId] ?? [];
+    const exists = existingList.some((i) => i.id === serverIssue.id);
+    const nextList = exists
+      ? existingList.map((i) => (i.id === serverIssue.id ? serverIssue : i))
+      : [serverIssue, ...existingList];
+    const openList = nextList.filter((i) => i.status === 'open' || i.status === 'investigating');
+
+    setOpsIssuesByOrder((prev) => ({ ...prev, [orderId]: nextList }));
+    setOpsBoardItems((boardPrev) =>
+      boardPrev.map((item) =>
+        item.order.id === orderId
+          ? {
+              ...item,
+              ops: {
+                ...item.ops,
+                openIssueCount: openList.length,
+                stockShortage: serverFlags
+                  ? serverFlags.stockShortage
+                  : openList.some((i) => i.issueType === 'stock_shortage'),
+                priceChanged: serverFlags
+                  ? serverFlags.priceChanged
+                  : openList.some((i) => i.issueType === 'price_change'),
+              },
+            }
+          : item,
+      ),
+    );
+    setIssueConflict((prev) => (prev && prev.issueId === serverIssue.id ? null : prev));
+  };
+
+  const handleUpdateOrderIssue = async (
+    orderId: number,
+    issueId: number,
+    patch: { status?: OrderIssueStatus; resolutionNote?: string; reason?: string },
+  ): Promise<boolean> => {
+    const existing = (opsIssuesByOrder[orderId] ?? []).find((i) => i.id === issueId);
+    if (!existing) return false;
+    if (patch.status) {
+      const check = validateIssueUpdate(
+        existing.status,
+        patch.status,
+        patch.resolutionNote ?? '',
+        patch.reason ?? '',
+      );
+      if (!check.ok) {
+        notify(check.error, 'error');
+        return false;
+      }
+    }
+
+    setSavingIssueId(issueId);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await updateOrderIssue(connection, issueId, {
+          expectedVersion: existing.version,
+          ...patch,
+        });
+        applyServerIssue(orderId, res.issue, res.flags);
+        void fetchOrderOpsHistory(connection, orderId)
+          .then((h) => setOpsHistoryByOrder((prev) => ({ ...prev, [orderId]: h.history })))
+          .catch(() => undefined);
+        notify('وضعیت مشکل سفارش به‌روزرسانی شد.', 'success');
+        return true;
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextStatus = patch.status ?? existing.status;
+      const isClosed = nextStatus === 'resolved' || nextStatus === 'dismissed';
+      const updatedIssue: OrderIssue = {
+        ...existing,
+        status: nextStatus,
+        resolutionNote: isClosed ? patch.resolutionNote ?? existing.resolutionNote : '',
+        resolvedBy: isClosed ? connection.wpUser?.id ?? 1 : null,
+        resolvedByName: isClosed ? connection.wpUser?.displayName ?? 'احمد پوررستمی' : null,
+        resolvedAt: isClosed ? nowIso : null,
+        version: existing.version + 1,
+        updatedAt: nowIso,
+      };
+      applyServerIssue(orderId, updatedIssue);
+      appendDemoHistory(
+        orderId,
+        'order_issue_updated',
+        `وضعیت مشکل «${ORDER_ISSUE_TYPE_LABELS[existing.issueType]}» به «${ORDER_ISSUE_STATUS_LABELS[nextStatus]}» تغییر کرد.`,
+        isClosed ? 'info' : 'warning',
+      );
+      notify('وضعیت مشکل سفارش به‌روزرسانی شد.', 'success');
+      return true;
+    } catch (err) {
+      if (isVersionConflictError(err)) {
+        if (err.currentIssue) {
+          setIssueConflict({
+            issueId,
+            message: err.message,
+            currentIssue: err.currentIssue,
+          });
+        } else if (isLiveOpsBackend) {
+          void loadLiveOrderOpsDetails(connection, orderId);
+          if (orderViewMode === 'board') {
+            void loadLiveOpsBoard(connection, opsWindowDays, opsBoardFilters.issueType);
+          }
+        }
+      }
+      notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی مشکل سفارش.', 'error');
+      return false;
+    } finally {
+      setSavingIssueId(null);
+    }
+  };
+
+  const handleCreateFollowUpTask = async (
+    orderId: number,
+    payload: {
+      issueId: number;
+      title: string;
+      notes: string;
+      taskDate: string;
+      priority: TaskPriority;
+      assigneeUserId: number | null;
+    },
+  ): Promise<boolean> => {
+    setCreatingTaskForIssueId(payload.issueId);
+    try {
+      if (isLiveOpsBackend) {
+        await createTask(connection, {
+          title: payload.title,
+          notes: payload.notes,
+          taskDate: payload.taskDate,
+          priority: payload.priority,
+          category: 'order_followup',
+          assigneeUserId: payload.assigneeUserId,
+          linkedOrderId: orderId,
+        });
+        const refreshed = await fetchTasksList(connection, { linkedOrderId: orderId, perPage: 50 });
+        setOpsTasksByOrder((prev) => ({ ...prev, [orderId]: refreshed.tasks }));
+        setOpsBoardItems((prev) =>
+          prev.map((item) =>
+            item.order.id === orderId
+              ? {
+                  ...item,
+                  ops: {
+                    ...item.ops,
+                    linkedTaskCount: refreshed.tasks.length,
+                    linkedOpenTaskCount: refreshed.tasks.filter(
+                      (t) => t.status === 'todo' || t.status === 'in_progress',
+                    ).length,
+                  },
+                }
+              : item,
+          ),
+        );
+        notify('وظیفه پیگیری با موفقیت ایجاد و به سفارش متصل شد.', 'success');
+        return true;
+      }
+
+      const nowIso = new Date().toISOString();
+      const assigneeName =
+        payload.assigneeUserId === null
+          ? null
+          : opsStaff.find((s) => s.id === payload.assigneeUserId)?.displayName ?? null;
+      const newTask: TaskItem = {
+        id: demoTaskSeqRef.current--,
+        title: payload.title,
+        notes: payload.notes,
+        taskDate: payload.taskDate,
+        dueTime: null,
+        priority: payload.priority,
+        category: 'order_followup',
+        status: 'todo',
+        assigneeUserId: payload.assigneeUserId,
+        assigneeName,
+        completionNote: '',
+        linkedOrderId: orderId,
+        recurrenceRule: 'none',
+        parentTaskId: null,
+        postponeCount: 0,
+        source: 'manual',
+        completedAt: null,
+        deletedAt: null,
+        createdBy: 1,
+        createdByName: 'احمد پوررستمی',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const nextTasks = [newTask, ...(opsTasksByOrder[orderId] ?? [])];
+      setOpsTasksByOrder((prev) => ({ ...prev, [orderId]: nextTasks }));
+      setOpsBoardItems((prev) =>
+        prev.map((item) =>
+          item.order.id === orderId
+            ? {
+                ...item,
+                ops: {
+                  ...item.ops,
+                  linkedTaskCount: nextTasks.length,
+                  linkedOpenTaskCount: nextTasks.filter(
+                    (t) => t.status === 'todo' || t.status === 'in_progress',
+                  ).length,
+                },
+              }
+            : item,
+        ),
+      );
+      appendDemoHistory(orderId, 'task_linked', `وظیفه پیگیری «${payload.title}» ثبت شد.`);
+      notify('وظیفه پیگیری با موفقیت ایجاد و به سفارش متصل شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ایجاد وظیفه پیگیری.', 'error');
+      return false;
+    } finally {
+      setCreatingTaskForIssueId(null);
     }
   };
 
@@ -723,15 +1536,433 @@ export default function App() {
   }, [orders, products, range]);
 
   const selectedOrder = useMemo(
-    () => (selectedOrderId !== null ? orders.find((o) => o.id === selectedOrderId) ?? null : null),
-    [orders, selectedOrderId],
+    () =>
+      selectedOrderId !== null
+        ? orders.find((o) => o.id === selectedOrderId) ??
+          opsBoardItems.find((i) => i.order.id === selectedOrderId)?.order ??
+          null
+        : null,
+    [orders, opsBoardItems, selectedOrderId],
   );
+
+  const selectedOrderOps = useMemo(
+    () =>
+      selectedOrderId !== null
+        ? opsBoardItems.find((i) => i.order.id === selectedOrderId)?.ops ?? null
+        : null,
+    [opsBoardItems, selectedOrderId],
+  );
+
+  const selectedOrderProfitBreakdown = useMemo(
+    () =>
+      selectedOrder
+        ? computeOrderProfit(selectedOrder, financeItemCosts, financeExpenses, financeExtraCosts)
+        : null,
+    [selectedOrder, financeItemCosts, financeExpenses, financeExtraCosts],
+  );
+
+  const initDemoFinanceState = (sourceOrders: Order[]) => {
+    const built = buildDemoFinanceDataset(sourceOrders);
+    setFinanceExpenses(built.expenses);
+    setFinanceMiscIncome(built.miscIncome);
+    setFinanceItemCosts(built.itemCosts);
+    setFinanceExtraCosts(built.extraCostsMap);
+    setFinanceExpHistory(built.historyByExpense);
+    setFinanceIncHistory(built.historyByIncome);
+  };
+
+  const loadLiveFinanceState = async (conn: StoreConnection, sourceOrders: Order[]) => {
+    setFinanceLoading(true);
+    try {
+      const orderIds = sourceOrders.slice(0, 250).map((o) => o.id);
+      const [expRes, incRes, costRes] = await Promise.all([
+        fetchFinanceExpenses(conn, { includeDeleted: isFinanceOwner }),
+        fetchFinanceMiscIncome(conn, { includeDeleted: isFinanceOwner }),
+        fetchFinanceItemCosts(conn, orderIds),
+      ]);
+      if (expRes.ok && Array.isArray(expRes.expenses)) setFinanceExpenses(expRes.expenses);
+      if (incRes.ok && Array.isArray(incRes.items)) setFinanceMiscIncome(incRes.items);
+      if (costRes.ok) {
+        if (Array.isArray(costRes.itemCosts)) setFinanceItemCosts(costRes.itemCosts);
+        if (costRes.orderExtraCosts && typeof costRes.orderExtraCosts === 'object') {
+          const normalized: Record<number, OrderExtraCosts> = {};
+          for (const [k, v] of Object.entries(costRes.orderExtraCosts)) {
+            normalized[Number(k)] = v;
+          }
+          setFinanceExtraCosts(normalized);
+        }
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در دریافت اطلاعات مالی.', 'error');
+    } finally {
+      setFinanceLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isLiveOpsBackend) return;
+    if (activeTab === 'reports' || selectedOrderId !== null) {
+      void loadLiveFinanceState(connection, orders);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, isLiveOpsBackend, connection.siteUrl]);
+
+  const handleSaveFinanceExpense = async (payload: {
+    id?: number;
+    expectedVersion?: number;
+    title: string;
+    amount: number;
+    expenseDate: string;
+    category: ExpenseCategory;
+    orderId: number | null;
+    referenceCode: string;
+    notes: string;
+  }): Promise<boolean> => {
+    setFinanceSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        if (payload.id) {
+          const res = await updateFinanceExpense(connection, payload.id, payload);
+          setFinanceExpenses((prev) => prev.map((e) => (e.id === res.expense.id ? res.expense : e)));
+          notify('هزینه با موفقیت ویرایش شد.', 'success');
+        } else {
+          const res = await createFinanceExpense(connection, payload);
+          setFinanceExpenses((prev) => [res.expense, ...prev]);
+          notify('هزینه جدید با موفقیت ثبت شد.', 'success');
+        }
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      if (payload.id) {
+        setFinanceExpenses((prev) =>
+          prev.map((e) =>
+            e.id === payload.id
+              ? {
+                  ...e,
+                  title: payload.title,
+                  amount: payload.amount,
+                  expenseDate: payload.expenseDate,
+                  category: payload.category,
+                  orderId: payload.orderId,
+                  referenceCode: payload.referenceCode,
+                  notes: payload.notes,
+                  version: e.version + 1,
+                  updatedBy: currentUserId,
+                  updatedAt: nowIso,
+                }
+              : e,
+          ),
+        );
+        const hId = (demoFinanceHistSeqRef.current += 1);
+        setFinanceExpHistory((prev) => ({
+          ...prev,
+          [payload.id!]: [
+            {
+              id: hId,
+              eventType: 'finance_expense_updated',
+              severity: 'info',
+              actorId: currentUserId,
+              actorName: currentUserName,
+              entityType: 'expense',
+              entityId: String(payload.id),
+              message: `ویرایش هزینه «${payload.title}»`,
+              context: null,
+              createdAt: nowIso,
+            },
+            ...(prev[payload.id!] ?? []),
+          ],
+        }));
+        notify('هزینه ویرایش شد (حالت دمو).', 'success');
+      } else {
+        const newId = (demoExpenseSeqRef.current += 1);
+        const item: FinanceExpense = {
+          id: newId,
+          title: payload.title,
+          amount: payload.amount,
+          currency: connection.storeCurrencyCode,
+          expenseDate: payload.expenseDate,
+          category: payload.category,
+          orderId: payload.orderId,
+          referenceCode: payload.referenceCode,
+          notes: payload.notes,
+          version: 1,
+          createdBy: currentUserId,
+          createdByName: currentUserName,
+          updatedBy: null,
+          deletedAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        setFinanceExpenses((prev) => [item, ...prev]);
+        const hId = (demoFinanceHistSeqRef.current += 1);
+        setFinanceExpHistory((prev) => ({
+          ...prev,
+          [newId]: [
+            {
+              id: hId,
+              eventType: 'finance_expense_created',
+              severity: 'info',
+              actorId: currentUserId,
+              actorName: currentUserName,
+              entityType: 'expense',
+              entityId: String(newId),
+              message: `ثبت هزینه «${payload.title}»`,
+              context: null,
+              createdAt: nowIso,
+            },
+          ],
+        }));
+        notify('هزینه جدید ثبت شد (حالت دمو).', 'success');
+      }
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ذخیره هزینه.', 'error');
+      return false;
+    } finally {
+      setFinanceSaving(false);
+    }
+  };
+
+  const handleDeleteFinanceExpense = async (expense: FinanceExpense) => {
+    try {
+      if (isLiveOpsBackend) {
+        const res = await deleteFinanceExpense(connection, expense.id, expense.version);
+        setFinanceExpenses((prev) => prev.map((e) => (e.id === expense.id ? res.expense : e)));
+      } else {
+        const nowIso = new Date().toISOString();
+        setFinanceExpenses((prev) =>
+          prev.map((e) => (e.id === expense.id ? { ...e, deletedAt: nowIso, version: e.version + 1 } : e)),
+        );
+      }
+      notify('هزینه حذف نرم شد و قابل بازیابی است.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در حذف هزینه.', 'error');
+    }
+  };
+
+  const handleRestoreFinanceExpense = async (expense: FinanceExpense) => {
+    try {
+      if (isLiveOpsBackend) {
+        const res = await restoreFinanceExpense(connection, expense.id, expense.version);
+        setFinanceExpenses((prev) => prev.map((e) => (e.id === expense.id ? res.expense : e)));
+      } else {
+        setFinanceExpenses((prev) =>
+          prev.map((e) => (e.id === expense.id ? { ...e, deletedAt: null, version: e.version + 1 } : e)),
+        );
+      }
+      notify('هزینه با موفقیت بازیابی شد.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در بازیابی هزینه.', 'error');
+    }
+  };
+
+  const handleLoadFinanceExpenseHistory = async (expenseId: number): Promise<FinanceHistoryEntry[]> => {
+    if (isLiveOpsBackend) {
+      return fetchFinanceExpenseHistory(connection, expenseId);
+    }
+    return financeExpHistory[expenseId] ?? [];
+  };
+
+  const handleSaveFinanceMiscIncome = async (payload: {
+    id?: number;
+    expectedVersion?: number;
+    title: string;
+    amount: number;
+    incomeDate: string;
+    category: MiscIncomeCategory;
+    referenceCode: string;
+    notes: string;
+  }): Promise<boolean> => {
+    setFinanceSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        if (payload.id) {
+          const res = await updateFinanceMiscIncome(connection, payload.id, payload);
+          setFinanceMiscIncome((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+          notify('درآمد متفرقه ویرایش شد.', 'success');
+        } else {
+          const res = await createFinanceMiscIncome(connection, payload);
+          setFinanceMiscIncome((prev) => [res.item, ...prev]);
+          notify('درآمد متفرقه جدید ثبت شد.', 'success');
+        }
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      if (payload.id) {
+        setFinanceMiscIncome((prev) =>
+          prev.map((i) =>
+            i.id === payload.id
+              ? {
+                  ...i,
+                  title: payload.title,
+                  amount: payload.amount,
+                  incomeDate: payload.incomeDate,
+                  category: payload.category,
+                  referenceCode: payload.referenceCode,
+                  notes: payload.notes,
+                  version: i.version + 1,
+                  updatedBy: currentUserId,
+                  updatedAt: nowIso,
+                }
+              : i,
+          ),
+        );
+        notify('درآمد متفرقه ویرایش شد (حالت دمو).', 'success');
+      } else {
+        const newId = (demoIncomeSeqRef.current += 1);
+        const item: FinanceMiscIncome = {
+          id: newId,
+          title: payload.title,
+          amount: payload.amount,
+          currency: connection.storeCurrencyCode,
+          incomeDate: payload.incomeDate,
+          category: payload.category,
+          referenceCode: payload.referenceCode,
+          notes: payload.notes,
+          version: 1,
+          createdBy: currentUserId,
+          createdByName: currentUserName,
+          updatedBy: null,
+          deletedAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        setFinanceMiscIncome((prev) => [item, ...prev]);
+        notify('درآمد متفرقه جدید ثبت شد (حالت دمو).', 'success');
+      }
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ذخیره درآمد متفرقه.', 'error');
+      return false;
+    } finally {
+      setFinanceSaving(false);
+    }
+  };
+
+  const handleDeleteFinanceMiscIncome = async (item: FinanceMiscIncome) => {
+    try {
+      if (isLiveOpsBackend) {
+        const res = await deleteFinanceMiscIncome(connection, item.id, item.version);
+        setFinanceMiscIncome((prev) => prev.map((i) => (i.id === item.id ? res.item : i)));
+      } else {
+        const nowIso = new Date().toISOString();
+        setFinanceMiscIncome((prev) =>
+          prev.map((i) => (i.id === item.id ? { ...i, deletedAt: nowIso, version: i.version + 1 } : i)),
+        );
+      }
+      notify('درآمد متفرقه حذف نرم شد.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در حذف درآمد.', 'error');
+    }
+  };
+
+  const handleRestoreFinanceMiscIncome = async (item: FinanceMiscIncome) => {
+    try {
+      if (isLiveOpsBackend) {
+        const res = await restoreFinanceMiscIncome(connection, item.id, item.version);
+        setFinanceMiscIncome((prev) => prev.map((i) => (i.id === item.id ? res.item : i)));
+      } else {
+        setFinanceMiscIncome((prev) =>
+          prev.map((i) => (i.id === item.id ? { ...i, deletedAt: null, version: i.version + 1 } : i)),
+        );
+      }
+      notify('درآمد متفرقه بازیابی شد.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در بازیابی درآمد.', 'error');
+    }
+  };
+
+  const handleLoadFinanceMiscIncomeHistory = async (incomeId: number): Promise<FinanceHistoryEntry[]> => {
+    if (isLiveOpsBackend) {
+      return fetchFinanceMiscIncomeHistory(connection, incomeId);
+    }
+    return financeIncHistory[incomeId] ?? [];
+  };
+
+  const handleSaveOrderCosts = async (
+    orderId: number,
+    payload: {
+      items: Array<{ productId: number; quantity: number; unitPurchaseCost: number | null }>;
+      packagingCost: number | null;
+      shippingCost: number | null;
+      extraCost: number | null;
+    },
+  ): Promise<boolean> => {
+    setFinanceSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await saveOrderCosts(connection, orderId, payload);
+        setFinanceItemCosts((prev) => [
+          ...prev.filter((c) => c.orderId !== orderId),
+          ...res.itemCosts,
+        ]);
+        setFinanceExtraCosts((prev) => ({
+          ...prev,
+          [orderId]: res.extraCosts,
+        }));
+      } else {
+        const nowIso = new Date().toISOString();
+        const updatedRecords: OrderItemCostRecord[] = payload.items.map((it) => ({
+          orderId,
+          productId: it.productId,
+          orderItemId: null,
+          unitPurchaseCost: it.unitPurchaseCost,
+          quantity: it.quantity,
+          currency: connection.storeCurrencyCode,
+          source: 'manual',
+          updatedAt: nowIso,
+        }));
+        setFinanceItemCosts((prev) => [
+          ...prev.filter((c) => c.orderId !== orderId),
+          ...updatedRecords,
+        ]);
+        setFinanceExtraCosts((prev) => ({
+          ...prev,
+          [orderId]: {
+            packagingCost: payload.packagingCost,
+            shippingCost: payload.shippingCost,
+            extraCost: payload.extraCost,
+          },
+        }));
+      }
+      notify('بهای تمام‌شده سفارش با موفقیت ذخیره شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ذخیره بهای تمام‌شده سفارش.', 'error');
+      return false;
+    } finally {
+      setFinanceSaving(false);
+    }
+  };
+
+  const openIssueTypesByOrder = useMemo(() => {
+    const map: Record<number, OrderIssueType[]> = {};
+    for (const [rawOrderId, list] of Object.entries(opsIssuesByOrder)) {
+      const types = list
+        .filter((i) => i.status === 'open' || i.status === 'investigating')
+        .map((i) => i.issueType);
+      if (types.length > 0) {
+        map[Number(rawOrderId)] = types;
+      }
+    }
+    return map;
+  }, [opsIssuesByOrder]);
+
+  const handleOpenOrderDetail = (order: Order, initialTab: OrderDetailTab = 'summary') => {
+    setSelectedOrderInitialTab(initialTab);
+    setSelectedOrderId(order.id);
+  };
 
   const handleHeaderRefresh = () => {
     if (connection.mode === 'live') {
       void syncLiveStore(connection, false);
+      if (isLiveOpsBackend && orderViewMode === 'board') {
+        void loadLiveOpsBoard(connection, opsWindowDays);
+      }
     } else {
-      setOrders(generateDemoOrders());
+      const fresh = generateDemoOrders();
+      setOrders(fresh);
+      initDemoOpsState(fresh);
       notify('گزارش‌های نمایشی به‌روزرسانی شدند.', 'success');
     }
   };
@@ -909,27 +2140,81 @@ export default function App() {
               onStatusFilterChange={setOrderStatusFilter}
               searchQuery={orderSearchQuery}
               onSearchQueryChange={setOrderSearchQuery}
-              onSelectOrder={(order) => setSelectedOrderId(order.id)}
+              onSelectOrder={handleOpenOrderDetail}
               onNotify={notify}
+              viewMode={orderViewMode}
+              onViewModeChange={setOrderViewMode}
+              boardItems={opsBoardItems}
+              openIssueTypesByOrder={openIssueTypesByOrder}
+              staff={opsStaff}
+              isLiveBackend={isLiveOpsBackend}
+              boardLoading={opsBoardLoading}
+              boardError={opsBoardError}
+              boardWindowDays={opsWindowDays}
+              busyOrderIds={opsBusyOrderIds}
+              conflictBanner={opsConflict}
+              onBoardWindowDaysChange={setOpsWindowDays}
+              boardFilters={opsBoardFilters}
+              onBoardFiltersChange={setOpsBoardFilters}
+              onRetryBoard={() => {
+                if (isLiveOpsBackend) {
+                  void loadLiveOpsBoard(connection, opsWindowDays, opsBoardFilters.issueType);
+                } else {
+                  initDemoOpsState(orders);
+                }
+              }}
+              onTransitionOrder={handleTransitionOrder}
+              onApplyConflictOps={applyServerOps}
+              onDismissConflict={() => setOpsConflict(null)}
             />
           )}
 
           {activeTab === 'reports' && (
-            <ReportsView
-              range={range === 'today' ? '7d' : range}
-              onRangeChange={setRange}
+            <FinanceWorkspace
+              orders={orders}
+              expenses={financeExpenses}
+              miscIncome={financeMiscIncome}
+              itemCosts={financeItemCosts}
+              extraCostsMap={financeExtraCosts}
               currency={currency}
               baseCurrency={connection.storeCurrencyCode}
               darkMode={darkMode}
-              kpi={analytics.kpi}
-              dailySeries={analytics.dailySeries}
-              paymentBreakdown={analytics.paymentBreakdown}
-              categoryBreakdown={analytics.categoryBreakdown}
-              cityBreakdown={analytics.cityBreakdown}
-              hourlySales={analytics.hourlySales}
-              topCustomers={analytics.topCustomers}
-              repeatRatePct={analytics.repeatRatePct}
+              isOwner={isFinanceOwner}
+              currentUserId={currentUserId}
+              loading={financeLoading}
+              saving={financeSaving}
+              onSaveExpense={handleSaveFinanceExpense}
+              onDeleteExpense={handleDeleteFinanceExpense}
+              onRestoreExpense={handleRestoreFinanceExpense}
+              onLoadExpenseHistory={handleLoadFinanceExpenseHistory}
+              onSaveMiscIncome={handleSaveFinanceMiscIncome}
+              onDeleteMiscIncome={handleDeleteFinanceMiscIncome}
+              onRestoreMiscIncome={handleRestoreFinanceMiscIncome}
+              onLoadMiscIncomeHistory={handleLoadFinanceMiscIncomeHistory}
+              onSaveOrderCosts={handleSaveOrderCosts}
+              onOpenOrderDetail={(orderId) => {
+                setSelectedOrderInitialTab('summary');
+                setSelectedOrderId(orderId);
+              }}
               onNotify={notify}
+              salesReportsContent={
+                <ReportsView
+                  range={range === 'today' ? '7d' : range}
+                  onRangeChange={setRange}
+                  currency={currency}
+                  baseCurrency={connection.storeCurrencyCode}
+                  darkMode={darkMode}
+                  kpi={analytics.kpi}
+                  dailySeries={analytics.dailySeries}
+                  paymentBreakdown={analytics.paymentBreakdown}
+                  categoryBreakdown={analytics.categoryBreakdown}
+                  cityBreakdown={analytics.cityBreakdown}
+                  hourlySales={analytics.hourlySales}
+                  topCustomers={analytics.topCustomers}
+                  repeatRatePct={analytics.repeatRatePct}
+                  onNotify={notify}
+                />
+              }
             />
           )}
 
@@ -977,7 +2262,7 @@ export default function App() {
         className="lg:hidden fixed bottom-0 inset-x-0 z-40 min-h-16 pb-safe bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 items-center"
         aria-label="ناوبری موبایل"
       >
-        {NAV_ITEMS.map(({ key, label, icon: Icon }) => {
+        {NAV_ITEMS.map(({ key, label, mobileLabel, icon: Icon }) => {
           const active = activeTab === key;
           return (
             <button
@@ -992,7 +2277,7 @@ export default function App() {
               }`}
             >
               <Icon className="h-5 w-5" aria-hidden="true" />
-              <span className="truncate max-w-full px-1">{label}</span>
+              <span className="truncate max-w-full px-1">{mobileLabel ?? label}</span>
             </button>
           );
         })}
@@ -1001,13 +2286,47 @@ export default function App() {
       {/* Order Detail Drawer / Bottom Sheet */}
       <OrderDetailSheet
         order={selectedOrder}
+        ops={selectedOrderOps}
+        issues={selectedOrderId !== null ? opsIssuesByOrder[selectedOrderId] ?? [] : []}
+        history={selectedOrderId !== null ? opsHistoryByOrder[selectedOrderId] ?? [] : []}
+        linkedTasks={selectedOrderId !== null ? opsTasksByOrder[selectedOrderId] ?? [] : []}
+        staff={opsStaff}
+        initialTab={selectedOrderInitialTab}
+        storeToday={connection.storeToday}
         currency={currency}
         baseCurrency={connection.storeCurrencyCode}
         loadingNotes={loadingOrderNotes}
+        loadingOpsDetails={opsDetailLoading}
+        opsDetailError={opsDetailError}
         saving={savingOrder}
-        onClose={() => setSelectedOrderId(null)}
+        savingOps={selectedOrderId !== null && opsBusyOrderIds.has(selectedOrderId)}
+        savingIssueId={savingIssueId}
+        creatingIssue={creatingIssue}
+        creatingTaskForIssueId={creatingTaskForIssueId}
+        opsConflict={opsConflict}
+        issueConflict={issueConflict}
+        onClose={() => {
+          setSelectedOrderId(null);
+          setOpsDetailError(null);
+        }}
         onUpdateStatus={handleUpdateOrderStatus}
         onAddNote={handleAddOrderNote}
+        onUpdateOps={handleUpdateOrderOps}
+        onApplyConflictOps={applyServerOps}
+        onDismissOpsConflict={() => setOpsConflict(null)}
+        onCreateIssue={handleCreateOrderIssue}
+        onUpdateIssue={handleUpdateOrderIssue}
+        onApplyConflictIssue={applyServerIssue}
+        onDismissIssueConflict={() => setIssueConflict(null)}
+        onCreateFollowUpTask={handleCreateFollowUpTask}
+        onRefreshOpsTab={(orderId) => {
+          if (isLiveOpsBackend) void loadLiveOrderOpsDetails(connection, orderId);
+        }}
+        orderProfitBreakdown={selectedOrderProfitBreakdown}
+        onOpenFinanceForOrder={() => {
+          setSelectedOrderId(null);
+          setActiveTab('reports');
+        }}
         onNotify={notify}
       />
 

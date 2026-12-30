@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       تراز — مرکز مدیریت و گزارش‌های ووکامرس
  * Description:       مدیریت سفارش‌ها، محصولات و گزارش‌های «تراز» داخل پیشخوان وردپرس همراه با احراز هویت امن مبتنی بر وردپرس، صفحه‌بندی واقعی و دیتابیس مرکزی.
- * Version:           1.3.0
+ * Version:           1.4.0
  * Author:            تراز
  * Text Domain:       taraz-wc-manager
  * Requires at least: 6.0
@@ -14,13 +14,14 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'TARAZ_WC_VERSION', '1.3.0' );
+define( 'TARAZ_WC_VERSION', '1.4.0' );
 define( 'TARAZ_WC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'TARAZ_WC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 
 require_once TARAZ_WC_PLUGIN_DIR . 'includes/class-taraz-db.php';
 require_once TARAZ_WC_PLUGIN_DIR . 'includes/class-taraz-tasks.php';
 require_once TARAZ_WC_PLUGIN_DIR . 'includes/class-taraz-order-ops.php';
+require_once TARAZ_WC_PLUGIN_DIR . 'includes/class-taraz-finance.php';
 
 register_activation_hook( __FILE__, function () {
 	taraz_db_migrate();

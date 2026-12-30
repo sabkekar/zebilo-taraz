@@ -1,11 +1,19 @@
 import type {
+  ExpenseCategory,
+  FinanceExpense,
+  FinanceHistoryEntry,
+  FinanceMiscIncome,
+  FinancePeriodSummary,
+  MiscIncomeCategory,
   Order,
+  OrderExtraCosts,
   OrderFulfillmentType,
   OrderIssue,
   OrderIssueFlags,
   OrderIssueSeverity,
   OrderIssueStatus,
   OrderIssueType,
+  OrderItemCostRecord,
   OrderOpStatus,
   OrderOps,
   OrderOpsBoard,
@@ -14,6 +22,7 @@ import type {
   PaginationMeta,
   StorageEngineMode,
   StoreConnection,
+  StoreCurrencyCode,
   TaskCategory,
   TaskCounts,
   TaskHistoryEntry,
@@ -276,6 +285,26 @@ function buildQueryString(params: Record<string, string | number | boolean | und
   return s ? `?${s}` : '';
 }
 
+async function safeTarazFetch(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (err instanceof TarazApiError) throw err;
+    const isTimeout =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    if (isTimeout) {
+      throw new TarazApiError('زمان انتظار برای پاسخ سرور به پایان رسید. لطفاً دوباره تلاش کنید.', {
+        status: 504,
+        code: 'timeout',
+      });
+    }
+    throw new TarazApiError('ارتباط با سرور برقرار نشد. اتصال اینترنت را بررسی و دوباره تلاش کنید.', {
+      status: 0,
+      code: 'network_error',
+    });
+  }
+}
+
 async function tarazApiRequest<T>(
   connection: StoreConnection,
   subPath: string,
@@ -298,7 +327,7 @@ async function tarazApiRequest<T>(
   if (wpCfg) {
     headers['X-WP-Nonce'] = wpCfg.nonce;
     const base = wpCfg.restUrl.replace(/\/+$/, '');
-    const resp = await fetch(`${base}${cleanSub}`, {
+    const resp = await safeTarazFetch(`${base}${cleanSub}`, {
       method,
       credentials: 'same-origin',
       headers,
@@ -315,7 +344,7 @@ async function tarazApiRequest<T>(
     }
     headers.Authorization = `Bearer ${token}`;
     const base = connection.siteUrl.replace(/\/+$/, '');
-    const resp = await fetch(`${base}/wp-json/taraz/v1${cleanSub}`, {
+    const resp = await safeTarazFetch(`${base}/wp-json/taraz/v1${cleanSub}`, {
       method,
       credentials: 'omit',
       headers,
@@ -329,7 +358,7 @@ async function tarazApiRequest<T>(
     throw new Error('برای دسترسی به مدیریت وظایف، ابتدا با حساب وردپرس وارد شوید.');
   }
   headers.Authorization = `Bearer ${token}`;
-  const resp = await fetch(`/api/taraz${cleanSub}`, {
+  const resp = await safeTarazFetch(`/api/taraz${cleanSub}`, {
     method,
     headers,
     body: options.body ? JSON.stringify(options.body) : undefined,
@@ -550,4 +579,290 @@ export async function updateOrderIssue(
     body: { ...payload, clientRequestId: idem },
   });
 }
+
+// --- Stage 3: Financial Management & Profit API Client ---
+
+export interface FinanceSummaryResponse {
+  ok: boolean;
+  currency: StoreCurrencyCode;
+  storeTimezone: string;
+  currentRole: 'owner' | 'manager';
+  current: FinancePeriodSummary;
+  previous: FinancePeriodSummary;
+}
+
+export interface FinanceExpensesQuery {
+  dateFrom?: string;
+  dateTo?: string;
+  category?: ExpenseCategory | 'all';
+  orderId?: number;
+  search?: string;
+  includeDeleted?: boolean;
+}
+
+export interface FinanceExpenseUpsertPayload {
+  expectedVersion?: number;
+  title?: string;
+  amount?: number;
+  expenseDate?: string;
+  category?: ExpenseCategory;
+  orderId?: number | null;
+  referenceCode?: string;
+  notes?: string;
+}
+
+export interface FinanceMiscIncomeQuery {
+  dateFrom?: string;
+  dateTo?: string;
+  category?: MiscIncomeCategory | 'all';
+  search?: string;
+  includeDeleted?: boolean;
+}
+
+export interface FinanceMiscIncomeUpsertPayload {
+  expectedVersion?: number;
+  title?: string;
+  amount?: number;
+  incomeDate?: string;
+  category?: MiscIncomeCategory;
+  referenceCode?: string;
+  notes?: string;
+}
+
+export interface FinanceItemCostsBatchResponse {
+  ok: boolean;
+  itemCosts: OrderItemCostRecord[];
+  orderExtraCosts: Record<string, OrderExtraCosts>;
+}
+
+export interface FinanceOrderCostsResponse {
+  ok: boolean;
+  orderId: number;
+  itemCosts: OrderItemCostRecord[];
+  extraCosts: OrderExtraCosts;
+  expenses: FinanceExpense[];
+}
+
+export interface FinanceOrderCostsSavePayload {
+  items: Array<{
+    productId: number;
+    orderItemId?: number | null;
+    quantity: number;
+    unitPurchaseCost: number | null;
+  }>;
+  packagingCost?: number | null;
+  shippingCost?: number | null;
+  extraCost?: number | null;
+}
+
+export async function fetchFinanceSummary(
+  connection: StoreConnection,
+  dateFrom: string,
+  dateTo: string,
+): Promise<FinanceSummaryResponse> {
+  const qs = buildQueryString({ date_from: dateFrom, date_to: dateTo });
+  return tarazApiRequest<FinanceSummaryResponse>(connection, `/finance/summary${qs}`);
+}
+
+export async function fetchFinanceExpenses(
+  connection: StoreConnection,
+  query: FinanceExpensesQuery = {},
+): Promise<{ ok: boolean; expenses: FinanceExpense[]; currentRole: 'owner' | 'manager' }> {
+  const qs = buildQueryString({
+    date_from: query.dateFrom,
+    date_to: query.dateTo,
+    category: query.category && query.category !== 'all' ? query.category : undefined,
+    order_id: query.orderId,
+    search: query.search?.trim() || undefined,
+    include_deleted: query.includeDeleted,
+  });
+  return tarazApiRequest(connection, `/finance/expenses${qs}`);
+}
+
+export async function createFinanceExpense(
+  connection: StoreConnection,
+  payload: Required<Pick<FinanceExpenseUpsertPayload, 'title' | 'amount' | 'expenseDate' | 'category'>> &
+    Omit<FinanceExpenseUpsertPayload, 'expectedVersion'>,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; expense: FinanceExpense }> {
+  const idem = idempotencyKey || generateClientRequestId('exp');
+  return tarazApiRequest(connection, '/finance/expenses', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function updateFinanceExpense(
+  connection: StoreConnection,
+  expenseId: number,
+  payload: FinanceExpenseUpsertPayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; expense: FinanceExpense }> {
+  const safeId = assertPositiveId(expenseId, 'هزینه');
+  const idem = idempotencyKey || generateClientRequestId('expu');
+  return tarazApiRequest(connection, `/finance/expenses/${safeId}`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function deleteFinanceExpense(
+  connection: StoreConnection,
+  expenseId: number,
+  expectedVersion?: number,
+): Promise<{ ok: boolean; expense: FinanceExpense }> {
+  const safeId = assertPositiveId(expenseId, 'هزینه');
+  const idem = generateClientRequestId('expd');
+  return tarazApiRequest(connection, `/finance/expenses/${safeId}/delete`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+  });
+}
+
+export async function restoreFinanceExpense(
+  connection: StoreConnection,
+  expenseId: number,
+  expectedVersion?: number,
+): Promise<{ ok: boolean; expense: FinanceExpense }> {
+  const safeId = assertPositiveId(expenseId, 'هزینه');
+  const idem = generateClientRequestId('expr');
+  return tarazApiRequest(connection, `/finance/expenses/${safeId}/restore`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+  });
+}
+
+export async function fetchFinanceExpenseHistory(
+  connection: StoreConnection,
+  expenseId: number,
+): Promise<FinanceHistoryEntry[]> {
+  const safeId = assertPositiveId(expenseId, 'هزینه');
+  const res = await tarazApiRequest<{ ok: boolean; history: FinanceHistoryEntry[] }>(
+    connection,
+    `/finance/expenses/${safeId}/history`,
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function fetchFinanceMiscIncome(
+  connection: StoreConnection,
+  query: FinanceMiscIncomeQuery = {},
+): Promise<{ ok: boolean; items: FinanceMiscIncome[]; currentRole: 'owner' | 'manager' }> {
+  const qs = buildQueryString({
+    date_from: query.dateFrom,
+    date_to: query.dateTo,
+    category: query.category && query.category !== 'all' ? query.category : undefined,
+    search: query.search?.trim() || undefined,
+    include_deleted: query.includeDeleted,
+  });
+  return tarazApiRequest(connection, `/finance/misc-income${qs}`);
+}
+
+export async function createFinanceMiscIncome(
+  connection: StoreConnection,
+  payload: Required<Pick<FinanceMiscIncomeUpsertPayload, 'title' | 'amount' | 'incomeDate' | 'category'>> &
+    Omit<FinanceMiscIncomeUpsertPayload, 'expectedVersion'>,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
+  const idem = idempotencyKey || generateClientRequestId('inc');
+  return tarazApiRequest(connection, '/finance/misc-income', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function updateFinanceMiscIncome(
+  connection: StoreConnection,
+  incomeId: number,
+  payload: FinanceMiscIncomeUpsertPayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
+  const safeId = assertPositiveId(incomeId, 'درآمد');
+  const idem = idempotencyKey || generateClientRequestId('incu');
+  return tarazApiRequest(connection, `/finance/misc-income/${safeId}`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function deleteFinanceMiscIncome(
+  connection: StoreConnection,
+  incomeId: number,
+  expectedVersion?: number,
+): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
+  const safeId = assertPositiveId(incomeId, 'درآمد');
+  const idem = generateClientRequestId('incd');
+  return tarazApiRequest(connection, `/finance/misc-income/${safeId}/delete`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+  });
+}
+
+export async function restoreFinanceMiscIncome(
+  connection: StoreConnection,
+  incomeId: number,
+  expectedVersion?: number,
+): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
+  const safeId = assertPositiveId(incomeId, 'درآمد');
+  const idem = generateClientRequestId('incr');
+  return tarazApiRequest(connection, `/finance/misc-income/${safeId}/restore`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+  });
+}
+
+export async function fetchFinanceMiscIncomeHistory(
+  connection: StoreConnection,
+  incomeId: number,
+): Promise<FinanceHistoryEntry[]> {
+  const safeId = assertPositiveId(incomeId, 'درآمد');
+  const res = await tarazApiRequest<{ ok: boolean; history: FinanceHistoryEntry[] }>(
+    connection,
+    `/finance/misc-income/${safeId}/history`,
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function fetchFinanceItemCosts(
+  connection: StoreConnection,
+  orderIds?: number[],
+): Promise<FinanceItemCostsBatchResponse> {
+  const qs =
+    orderIds && orderIds.length > 0
+      ? buildQueryString({ order_ids: orderIds.slice(0, 250).join(',') })
+      : '';
+  return tarazApiRequest<FinanceItemCostsBatchResponse>(connection, `/finance/item-costs${qs}`);
+}
+
+export async function fetchOrderCosts(
+  connection: StoreConnection,
+  orderId: number,
+): Promise<FinanceOrderCostsResponse> {
+  const safeId = assertPositiveId(orderId, 'سفارش');
+  return tarazApiRequest<FinanceOrderCostsResponse>(connection, `/finance/orders/${safeId}/costs`);
+}
+
+export async function saveOrderCosts(
+  connection: StoreConnection,
+  orderId: number,
+  payload: FinanceOrderCostsSavePayload,
+  idempotencyKey?: string,
+): Promise<FinanceOrderCostsResponse> {
+  const safeId = assertPositiveId(orderId, 'سفارش');
+  const idem = idempotencyKey || generateClientRequestId('cost');
+  return tarazApiRequest<FinanceOrderCostsResponse>(connection, `/finance/orders/${safeId}/costs`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
 

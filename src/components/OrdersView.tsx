@@ -1,5 +1,16 @@
-import { Download, Search, RotateCcw, ChevronLeft } from 'lucide-react';
-import type { CurrencyUnit, Order, OrderStatus, PaginationMeta, StoreCurrencyCode } from '../types';
+import { Download, Search, RotateCcw, ChevronLeft, List, Kanban } from 'lucide-react';
+import type {
+  CurrencyUnit,
+  Order,
+  OrderIssueType,
+  OrderOpStatus,
+  OrderOps,
+  OrderOpsBoardItem,
+  OrderStatus,
+  PaginationMeta,
+  StoreCurrencyCode,
+  TaskStaffMember,
+} from '../types';
 import {
   STATUS_LABELS,
   countOrdersByStatus,
@@ -11,6 +22,13 @@ import {
   toPersianDigits,
 } from '../utils/analytics';
 import { StatusText } from './StatusText';
+import {
+  OrderOpsBoard,
+  type OrderOpsBoardFilters,
+  type OrderOpsConflictBanner,
+} from './OrderOpsBoard';
+
+export type OrderViewMode = 'list' | 'board';
 
 interface OrdersViewProps {
   orders: Order[];
@@ -23,8 +41,31 @@ interface OrdersViewProps {
   onStatusFilterChange: (status: OrderStatus | 'all') => void;
   searchQuery: string;
   onSearchQueryChange: (q: string) => void;
-  onSelectOrder: (order: Order) => void;
+  onSelectOrder: (order: Order, initialTab?: 'summary' | 'ops' | 'issues' | 'history') => void;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
+  // Stage 2.2.ت Operations Board props
+  viewMode: OrderViewMode;
+  onViewModeChange: (mode: OrderViewMode) => void;
+  boardItems: OrderOpsBoardItem[];
+  openIssueTypesByOrder: Record<number, OrderIssueType[]>;
+  staff: TaskStaffMember[];
+  isLiveBackend: boolean;
+  boardLoading: boolean;
+  boardError: string | null;
+  boardWindowDays: number;
+  boardFilters: OrderOpsBoardFilters;
+  busyOrderIds: ReadonlySet<number>;
+  conflictBanner: OrderOpsConflictBanner | null;
+  onBoardFiltersChange: (next: OrderOpsBoardFilters) => void;
+  onBoardWindowDaysChange: (days: number) => void;
+  onRetryBoard: () => void;
+  onTransitionOrder: (
+    orderId: number,
+    nextStatus: OrderOpStatus,
+    options?: { reason?: string; cancelReason?: string },
+  ) => Promise<boolean>;
+  onApplyConflictOps: (orderId: number, ops: OrderOps) => void;
+  onDismissConflict: () => void;
 }
 
 const FILTER_TABS: (OrderStatus | 'all')[] = [
@@ -62,6 +103,24 @@ export function OrdersView({
   onSearchQueryChange,
   onSelectOrder,
   onNotify,
+  viewMode,
+  onViewModeChange,
+  boardItems,
+  openIssueTypesByOrder,
+  staff,
+  isLiveBackend,
+  boardLoading,
+  boardError,
+  boardWindowDays,
+  boardFilters,
+  busyOrderIds,
+  conflictBanner,
+  onBoardFiltersChange,
+  onBoardWindowDaysChange,
+  onRetryBoard,
+  onTransitionOrder,
+  onApplyConflictOps,
+  onDismissConflict,
 }: OrdersViewProps) {
   const counts = countOrdersByStatus(orders);
   const filtered = filterOrders(orders, statusFilter, searchQuery);
@@ -82,27 +141,101 @@ export function OrdersView({
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">مدیریت سفارش‌ها</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-            {formatNumber(filtered.length)} سفارش نمایش داده شده از {formatNumber(orders.length)} بارگذاری‌شده
-            {pagination && pagination.total > orders.length
-              ? ` (مجموع فروشگاه: ${formatNumber(pagination.total)})`
-              : ''}
+            {viewMode === 'list' ? (
+              <>
+                {formatNumber(filtered.length)} سفارش نمایش داده شده از {formatNumber(orders.length)} بارگذاری‌شده
+                {pagination && pagination.total > orders.length
+                  ? ` (مجموع فروشگاه: ${formatNumber(pagination.total)})`
+                  : ''}
+              </>
+            ) : (
+              <>
+                برد عملیات داخلی — {formatNumber(boardItems.length)} سفارش در صف پیگیری و بازه انتخابی
+              </>
+            )}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors self-start sm:self-auto whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>خروجی CSV</span>
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {/* View Mode Switcher: List / Operations Board */}
+          <div
+            role="tablist"
+            aria-label="نحوه نمایش سفارش‌ها"
+            className="inline-flex items-center p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'list'}
+              onClick={() => onViewModeChange('list')}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                viewMode === 'list'
+                  ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <List className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>نمای لیست</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'board'}
+              onClick={() => onViewModeChange('board')}
+              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                viewMode === 'board'
+                  ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Kanban className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>برد عملیات</span>
+            </button>
+          </div>
+
+          {viewMode === 'list' && (
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>خروجی CSV</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Search + Status Filter Tabs */}
-      <div className="space-y-3">
-        <div className="relative max-w-md">
-          <Search
-            className="h-4 w-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+      {viewMode === 'board' ? (
+        <OrderOpsBoard
+          items={boardItems}
+          openIssueTypesByOrder={openIssueTypesByOrder}
+          staff={staff}
+          currency={currency}
+          baseCurrency={baseCurrency}
+          isLiveBackend={isLiveBackend}
+          loading={boardLoading}
+          error={boardError}
+          windowDays={boardWindowDays}
+          filters={boardFilters}
+          busyOrderIds={busyOrderIds}
+          conflictBanner={conflictBanner}
+          onFiltersChange={onBoardFiltersChange}
+          onWindowDaysChange={onBoardWindowDaysChange}
+          onRetry={onRetryBoard}
+          onSelectOrder={onSelectOrder}
+          onTransitionOrder={onTransitionOrder}
+          onApplyConflictOps={onApplyConflictOps}
+          onDismissConflict={onDismissConflict}
+          onNotify={onNotify}
+        />
+      ) : (
+        <>
+          {/* Search + Status Filter Tabs */}
+          <div className="space-y-3">
+            <div className="relative max-w-md">
+              <Search
+                className="h-4 w-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
             aria-hidden="true"
           />
           <label htmlFor="orders-search" className="sr-only">
@@ -281,6 +414,8 @@ export function OrdersView({
               </button>
             </div>
           )}
+        </>
+      )}
         </>
       )}
     </div>

@@ -379,3 +379,182 @@ export interface OrderOpsBoard {
   items: OrderOpsBoardItem[];
 }
 
+// --- Stage 3: Financial Management & True Profit Calculation ---
+
+export type FinanceDateRangeKey =
+  | 'today'
+  | 'yesterday'
+  | '7d'
+  | 'this_month'
+  | 'last_month'
+  | 'custom';
+
+export type ExpenseCategory =
+  | 'inventory_purchase'
+  | 'shipping'
+  | 'packaging'
+  | 'advertising'
+  | 'payroll'
+  | 'operating'
+  | 'other';
+
+export type MiscIncomeCategory = 'side_income' | 'misc_receipt' | 'adjustment';
+
+export interface FinanceExpense {
+  id: number;
+  title: string;
+  amount: number;
+  currency: StoreCurrencyCode;
+  expenseDate: string; // YYYY-MM-DD
+  category: ExpenseCategory;
+  orderId: number | null;
+  referenceCode: string;
+  notes: string;
+  version: number;
+  createdBy: number;
+  createdByName: string;
+  updatedBy: number | null;
+  deletedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FinanceMiscIncome {
+  id: number;
+  title: string;
+  amount: number;
+  currency: StoreCurrencyCode;
+  incomeDate: string; // YYYY-MM-DD
+  category: MiscIncomeCategory;
+  referenceCode: string;
+  notes: string;
+  version: number;
+  createdBy: number;
+  createdByName: string;
+  updatedBy: number | null;
+  deletedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrderItemCostRecord {
+  id?: number;
+  orderId: number;
+  productId: number;
+  orderItemId: number | null;
+  unitPurchaseCost: number | null;
+  quantity: number;
+  currency: StoreCurrencyCode;
+  source: string;
+  updatedAt: string;
+}
+
+export interface OrderExtraCosts {
+  packagingCost: number | null;
+  shippingCost: number | null;
+  extraCost: number | null;
+}
+
+export interface FinanceHistoryEntry {
+  id: number;
+  eventType: string;
+  severity: string;
+  actorId: number;
+  actorName: string;
+  entityType: string;
+  entityId: string;
+  message: string;
+  context: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface OrderProfitBreakdown {
+  orderId: number;
+  orderNumber: string;
+  orderDate: string;
+  status: OrderStatus;
+  customerName: string;
+  grossTotal: number;
+  netSales: number;
+  productSalesExShipping: number;
+  discount: number;
+  shippingCharged: number;
+  refunded: number;
+  knownCogsTotal: number;
+  cogsTotal: number | null;
+  cogsComplete: boolean;
+  missingCostItemsCount: number;
+  linkedExpenses: number;
+  opsExtraCosts: number;
+  totalDirectExtraCosts: number;
+  grossProfit: number | null;
+  netProfitEstimate: number | null;
+  marginPct: number | null;
+}
+
+export interface FinancePeriodSummary {
+  dateFrom: string;
+  dateTo: string;
+  grossSales: number;
+  netSales: number;
+  productSalesExShipping: number;
+  discountTotal: number;
+  shippingTotal: number;
+  refundedTotal: number;
+  miscIncomeTotal: number;
+  totalExpenses: number;
+  inventoryPurchaseTotal: number;
+  nonInventoryExpenses: number;
+  opsExtraCostsTotal: number;
+  cogsTotal: number;
+  orderCount: number;
+  cogsCompleteOrderCount: number;
+  cogsCoveragePct: number;
+  isProfitComplete: boolean;
+  avgOrderValue: number;
+  grossProfit: number | null;
+  estimatedGrossProfit: number | null;
+  estimatedNetProfit: number | null;
+  expensesByCategory: Partial<Record<ExpenseCategory, number>>;
+}
+
+export interface FinanceDailyPoint {
+  dateKey: string;
+  label: string;
+  netSales: number;
+  expenses: number;
+  nonInventoryExpenses: number;
+  miscIncome: number;
+  cogs: number;
+  orders: number;
+  cogsCompleteOrders: number;
+  profitEstimate: number | null;
+}
+
+export interface FinanceMonthlyPoint {
+  monthKey: string;
+  label: string;
+  netSales: number;
+  expenses: number;
+  miscIncome: number;
+  cogs: number;
+  orders: number;
+  cogsCompleteOrders: number;
+  profitEstimate: number | null;
+}
+
+export interface ProductProfitStat {
+  productId: number;
+  name: string;
+  category: string;
+  unitsSold: number;
+  revenue: number;
+  knownCogs: number;
+  costedUnits: number;
+  missingCostUnits: number;
+  cogsComplete: boolean;
+  grossProfit: number | null;
+  marginPct: number | null;
+}
+
+

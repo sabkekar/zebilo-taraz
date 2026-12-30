@@ -8,7 +8,7 @@ export type AllowedProxyMethod = 'GET' | 'POST';
 
 export interface TarazProxyRouteMatch {
   allowed: true;
-  group: 'tasks' | 'orders' | 'order-ops';
+  group: 'tasks' | 'orders' | 'order-ops' | 'finance';
   method: AllowedProxyMethod;
   subPath: string;
 }
@@ -27,6 +27,18 @@ const ORDER_OPS_UPDATE_RE = new RegExp(`^/order-ops/${POSITIVE_ID_RE}$`);
 const ORDER_OPS_HISTORY_RE = new RegExp(`^/order-ops/${POSITIVE_ID_RE}/history$`);
 const ORDER_OPS_ISSUES_RE = new RegExp(`^/order-ops/${POSITIVE_ID_RE}/issues$`);
 const ORDER_OPS_ISSUE_UPDATE_RE = new RegExp(`^/order-ops/issues/${POSITIVE_ID_RE}$`);
+
+const FINANCE_SUMMARY_RE = /^\/finance\/summary$/;
+const FINANCE_EXPENSES_RE = /^\/finance\/expenses$/;
+const FINANCE_EXPENSE_ID_RE = new RegExp(`^/finance/expenses/${POSITIVE_ID_RE}$`);
+const FINANCE_EXPENSE_ACTION_RE = new RegExp(`^/finance/expenses/${POSITIVE_ID_RE}/(?:delete|restore)$`);
+const FINANCE_EXPENSE_HISTORY_RE = new RegExp(`^/finance/expenses/${POSITIVE_ID_RE}/history$`);
+const FINANCE_INCOME_RE = /^\/finance\/misc-income$/;
+const FINANCE_INCOME_ID_RE = new RegExp(`^/finance/misc-income/${POSITIVE_ID_RE}$`);
+const FINANCE_INCOME_ACTION_RE = new RegExp(`^/finance/misc-income/${POSITIVE_ID_RE}/(?:delete|restore)$`);
+const FINANCE_INCOME_HISTORY_RE = new RegExp(`^/finance/misc-income/${POSITIVE_ID_RE}/history$`);
+const FINANCE_ITEM_COSTS_RE = /^\/finance\/item-costs$/;
+const FINANCE_ORDER_COSTS_RE = new RegExp(`^/finance/orders/${POSITIVE_ID_RE}/costs$`);
 
 const UNSAFE_PATH_RE = /(?:\.\.|\\|%|\s|\/\/|\?|#|\0)/;
 
@@ -79,6 +91,37 @@ export function matchTarazProxyRoute(rawMethod: string, rawSubPath: string): Tar
   if (ORDER_OPS_UPDATE_RE.test(subPath) || ORDER_OPS_ISSUE_UPDATE_RE.test(subPath)) {
     return method === 'POST'
       ? { allowed: true, group: 'order-ops', method: 'POST', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  // Strict Stage 3 finance endpoints (exact route & method matching).
+  if (
+    FINANCE_SUMMARY_RE.test(subPath) ||
+    FINANCE_EXPENSE_HISTORY_RE.test(subPath) ||
+    FINANCE_INCOME_HISTORY_RE.test(subPath) ||
+    FINANCE_ITEM_COSTS_RE.test(subPath)
+  ) {
+    return method === 'GET'
+      ? { allowed: true, group: 'finance', method: 'GET', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  if (
+    FINANCE_EXPENSES_RE.test(subPath) ||
+    FINANCE_INCOME_RE.test(subPath) ||
+    FINANCE_ORDER_COSTS_RE.test(subPath)
+  ) {
+    return { allowed: true, group: 'finance', method, subPath };
+  }
+
+  if (
+    FINANCE_EXPENSE_ID_RE.test(subPath) ||
+    FINANCE_EXPENSE_ACTION_RE.test(subPath) ||
+    FINANCE_INCOME_ID_RE.test(subPath) ||
+    FINANCE_INCOME_ACTION_RE.test(subPath)
+  ) {
+    return method === 'POST'
+      ? { allowed: true, group: 'finance', method: 'POST', subPath }
       : { allowed: false, reason: 'method_not_allowed' };
   }
 
