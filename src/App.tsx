@@ -621,6 +621,24 @@ export default function App() {
         storeCurrencyCode: detectedCurrency,
         lastSyncedAt: data.syncedAt ?? new Date().toISOString(),
       };
+      if (connectionRef.current.mode !== 'live' || connectionRef.current.siteUrl !== updatedConn.siteUrl) {
+        setFinanceExpenses([]);
+        setFinanceMiscIncome([]);
+        setFinanceItemCosts([]);
+        setFinanceExtraCosts({});
+        setFinanceExpHistory({});
+        setFinanceIncHistory({});
+        setProcSuppliers([]);
+        setProcPurchases([]);
+        setProcPayments([]);
+        setProcPurchaseHistory({});
+        setProcSupplierHistory({});
+        setInvMovements([]);
+        setInvIssues([]);
+        setInvMovHistory({});
+        setInvIssueHistory({});
+        setInvLastOkalaRun(null);
+      }
       setConnection(updatedConn);
       if (!silent) {
         notify('اطلاعات فروشگاه ووکامرس با موفقیت همگام‌سازی شد.', 'success');
@@ -3020,7 +3038,11 @@ export default function App() {
     try {
       if (isLiveOpsBackend) {
         const res = await deleteFinanceExpense(connection, expense.id, expense.version);
-        setFinanceExpenses((prev) => prev.map((e) => (e.id === expense.id ? res.expense : e)));
+        if (res.expense) {
+          setFinanceExpenses((prev) => prev.map((e) => (e.id === expense.id ? res.expense : e)));
+        } else {
+          await loadLiveFinanceState(connection, orders);
+        }
       } else {
         const nowIso = new Date().toISOString();
         setFinanceExpenses((prev) =>
@@ -3037,7 +3059,11 @@ export default function App() {
     try {
       if (isLiveOpsBackend) {
         const res = await restoreFinanceExpense(connection, expense.id, expense.version);
-        setFinanceExpenses((prev) => prev.map((e) => (e.id === expense.id ? res.expense : e)));
+        if (res.expense) {
+          setFinanceExpenses((prev) => prev.map((e) => (e.id === expense.id ? res.expense : e)));
+        } else {
+          await loadLiveFinanceState(connection, orders);
+        }
       } else {
         setFinanceExpenses((prev) =>
           prev.map((e) => (e.id === expense.id ? { ...e, deletedAt: null, version: e.version + 1 } : e)),
@@ -3071,11 +3097,19 @@ export default function App() {
       if (isLiveOpsBackend) {
         if (payload.id) {
           const res = await updateFinanceMiscIncome(connection, payload.id, payload);
-          setFinanceMiscIncome((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+          if (res.item) {
+            setFinanceMiscIncome((prev) => prev.map((i) => (i.id === res.item.id ? res.item : i)));
+          } else {
+            await loadLiveFinanceState(connection, orders);
+          }
           notify('درآمد متفرقه ویرایش شد.', 'success');
         } else {
           const res = await createFinanceMiscIncome(connection, payload);
-          setFinanceMiscIncome((prev) => [res.item, ...prev]);
+          if (res.item) {
+            setFinanceMiscIncome((prev) => [res.item, ...prev]);
+          } else {
+            await loadLiveFinanceState(connection, orders);
+          }
           notify('درآمد متفرقه جدید ثبت شد.', 'success');
         }
         return true;
@@ -3136,7 +3170,11 @@ export default function App() {
     try {
       if (isLiveOpsBackend) {
         const res = await deleteFinanceMiscIncome(connection, item.id, item.version);
-        setFinanceMiscIncome((prev) => prev.map((i) => (i.id === item.id ? res.item : i)));
+        if (res.item) {
+          setFinanceMiscIncome((prev) => prev.map((i) => (i.id === item.id ? res.item : i)));
+        } else {
+          await loadLiveFinanceState(connection, orders);
+        }
       } else {
         const nowIso = new Date().toISOString();
         setFinanceMiscIncome((prev) =>
@@ -3153,7 +3191,11 @@ export default function App() {
     try {
       if (isLiveOpsBackend) {
         const res = await restoreFinanceMiscIncome(connection, item.id, item.version);
-        setFinanceMiscIncome((prev) => prev.map((i) => (i.id === item.id ? res.item : i)));
+        if (res.item) {
+          setFinanceMiscIncome((prev) => prev.map((i) => (i.id === item.id ? res.item : i)));
+        } else {
+          await loadLiveFinanceState(connection, orders);
+        }
       } else {
         setFinanceMiscIncome((prev) =>
           prev.map((i) => (i.id === item.id ? { ...i, deletedAt: null, version: i.version + 1 } : i)),

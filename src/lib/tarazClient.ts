@@ -775,7 +775,31 @@ export async function fetchFinanceMiscIncome(
     search: query.search?.trim() || undefined,
     include_deleted: query.includeDeleted,
   });
-  return tarazApiRequest(connection, `/finance/misc-income${qs}`);
+  const res = await tarazApiRequest<{
+    ok: boolean;
+    items?: FinanceMiscIncome[];
+    miscIncome?: FinanceMiscIncome[];
+    currentRole?: 'owner' | 'manager';
+  }>(connection, `/finance/misc-income${qs}`);
+  const items = Array.isArray(res.miscIncome)
+    ? res.miscIncome
+    : Array.isArray(res.items)
+      ? res.items
+      : [];
+  return {
+    ok: Boolean(res.ok),
+    items,
+    currentRole: res.currentRole ?? 'owner',
+  };
+}
+
+function normalizeMiscIncomeResponse(res: {
+  ok: boolean;
+  item?: FinanceMiscIncome;
+  income?: FinanceMiscIncome;
+}): { ok: boolean; item: FinanceMiscIncome } {
+  const item = (res.income ?? res.item) as FinanceMiscIncome;
+  return { ok: Boolean(res.ok), item };
 }
 
 export async function createFinanceMiscIncome(
@@ -785,11 +809,16 @@ export async function createFinanceMiscIncome(
   idempotencyKey?: string,
 ): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
   const idem = idempotencyKey || generateClientRequestId('inc');
-  return tarazApiRequest(connection, '/finance/misc-income', {
-    method: 'POST',
-    idempotencyKey: idem,
-    body: { ...payload, clientRequestId: idem },
-  });
+  const res = await tarazApiRequest<{ ok: boolean; item?: FinanceMiscIncome; income?: FinanceMiscIncome }>(
+    connection,
+    '/finance/misc-income',
+    {
+      method: 'POST',
+      idempotencyKey: idem,
+      body: { ...payload, clientRequestId: idem },
+    },
+  );
+  return normalizeMiscIncomeResponse(res);
 }
 
 export async function updateFinanceMiscIncome(
@@ -800,11 +829,16 @@ export async function updateFinanceMiscIncome(
 ): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
   const safeId = assertPositiveId(incomeId, 'درآمد');
   const idem = idempotencyKey || generateClientRequestId('incu');
-  return tarazApiRequest(connection, `/finance/misc-income/${safeId}`, {
-    method: 'POST',
-    idempotencyKey: idem,
-    body: { ...payload, clientRequestId: idem },
-  });
+  const res = await tarazApiRequest<{ ok: boolean; item?: FinanceMiscIncome; income?: FinanceMiscIncome }>(
+    connection,
+    `/finance/misc-income/${safeId}`,
+    {
+      method: 'POST',
+      idempotencyKey: idem,
+      body: { ...payload, clientRequestId: idem },
+    },
+  );
+  return normalizeMiscIncomeResponse(res);
 }
 
 export async function deleteFinanceMiscIncome(
@@ -814,11 +848,16 @@ export async function deleteFinanceMiscIncome(
 ): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
   const safeId = assertPositiveId(incomeId, 'درآمد');
   const idem = generateClientRequestId('incd');
-  return tarazApiRequest(connection, `/finance/misc-income/${safeId}/delete`, {
-    method: 'POST',
-    idempotencyKey: idem,
-    body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
-  });
+  const res = await tarazApiRequest<{ ok: boolean; item?: FinanceMiscIncome; income?: FinanceMiscIncome }>(
+    connection,
+    `/finance/misc-income/${safeId}/delete`,
+    {
+      method: 'POST',
+      idempotencyKey: idem,
+      body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+    },
+  );
+  return normalizeMiscIncomeResponse(res);
 }
 
 export async function restoreFinanceMiscIncome(
@@ -828,11 +867,16 @@ export async function restoreFinanceMiscIncome(
 ): Promise<{ ok: boolean; item: FinanceMiscIncome }> {
   const safeId = assertPositiveId(incomeId, 'درآمد');
   const idem = generateClientRequestId('incr');
-  return tarazApiRequest(connection, `/finance/misc-income/${safeId}/restore`, {
-    method: 'POST',
-    idempotencyKey: idem,
-    body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
-  });
+  const res = await tarazApiRequest<{ ok: boolean; item?: FinanceMiscIncome; income?: FinanceMiscIncome }>(
+    connection,
+    `/finance/misc-income/${safeId}/restore`,
+    {
+      method: 'POST',
+      idempotencyKey: idem,
+      body: { ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+    },
+  );
+  return normalizeMiscIncomeResponse(res);
 }
 
 export async function fetchFinanceMiscIncomeHistory(

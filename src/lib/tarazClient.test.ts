@@ -11,6 +11,7 @@ import {
   createSupplier,
   createSupplierPayment,
   deleteFinanceExpense,
+  deleteFinanceMiscIncome,
   deleteSupplierPayment,
   fetchFinanceExpenseHistory,
   fetchFinanceExpenses,
@@ -34,6 +35,7 @@ import {
   isRequestInProgressError,
   isVersionConflictError,
   restoreFinanceExpense,
+  restoreFinanceMiscIncome,
   saveOrderCosts,
   updateFinanceExpense,
   createInventoryIssue,
@@ -535,7 +537,7 @@ test('tarazClient supports Stage 3 finance endpoints, idempotency, 403 RBAC, and
   await withMockFetch(
     (call) => {
       step += 1;
-      if (call.url.startsWith('/api/taraz/finance/expenses/9') && call.method === 'POST' && step === 9) {
+      if (call.url === '/api/taraz/finance/expenses/9' && call.method === 'POST') {
         return new Response(
           JSON.stringify({ ok: false, code: 'version_conflict', error: 'نسخه هزینه تغییر کرده است.' }),
           { status: 409, headers: { 'Content-Type': 'application/json' } },
@@ -547,8 +549,32 @@ test('tarazClient supports Stage 3 finance endpoints, idempotency, 403 RBAC, and
           { status: 403, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (call.url.startsWith('/api/taraz/finance/misc-income?') && call.method === 'GET') {
+        return new Response(
+          JSON.stringify({ ok: true, miscIncome: [{ id: 12, title: 'درآمد جانبی', amount: 50000, version: 1, deletedAt: null }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url === '/api/taraz/finance/misc-income' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({ ok: true, income: { id: 13, title: 'درآمد جانبی', amount: 50000, version: 1, deletedAt: null } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url === '/api/taraz/finance/misc-income/13/delete' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({ ok: true, income: { id: 13, title: 'درآمد جانبی', amount: 50000, version: 2, deletedAt: '2026-05-10 12:00:00' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url === '/api/taraz/finance/misc-income/13/restore' && call.method === 'POST') {
+        return new Response(
+          JSON.stringify({ ok: true, income: { id: 13, title: 'درآمد جانبی', amount: 50000, version: 3, deletedAt: null } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       return new Response(
-        JSON.stringify({ ok: true, expenses: [], items: [], itemCosts: [], orderExtraCosts: {}, history: [] }),
+        JSON.stringify({ ok: true, expenses: [], miscIncome: [], itemCosts: [], orderExtraCosts: {}, history: [] }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
     },
@@ -563,13 +589,22 @@ test('tarazClient supports Stage 3 finance endpoints, idempotency, 403 RBAC, and
       await fetchFinanceExpenseHistory(mockConnection, 9);
       await deleteFinanceExpense(mockConnection, 9, 1);
       await restoreFinanceExpense(mockConnection, 9, 2);
-      await fetchFinanceMiscIncome(mockConnection, { category: 'side_income' });
-      await createFinanceMiscIncome(mockConnection, {
+      const listInc = await fetchFinanceMiscIncome(mockConnection, { category: 'side_income' });
+      assert.equal(listInc.items.length, 1);
+      assert.equal(listInc.items[0].id, 12);
+      const createdInc = await createFinanceMiscIncome(mockConnection, {
         title: 'درآمد جانبی',
         amount: 50000,
         incomeDate: '2026-05-10',
         category: 'side_income',
       });
+      assert.equal(createdInc.item.id, 13);
+      const deletedInc = await deleteFinanceMiscIncome(mockConnection, 13, 1);
+      assert.equal(deletedInc.item.id, 13);
+      assert.ok(deletedInc.item.deletedAt);
+      const restoredInc = await restoreFinanceMiscIncome(mockConnection, 13, 2);
+      assert.equal(restoredInc.item.id, 13);
+      assert.equal(restoredInc.item.deletedAt, null);
       await assert.rejects(
         () => updateFinanceExpense(mockConnection, 9, { expectedVersion: 1, title: 'تغییر' }),
         (err: unknown) => {
@@ -605,9 +640,11 @@ test('tarazClient supports Stage 3 finance endpoints, idempotency, 403 RBAC, and
       assert.equal(calls[3].url, '/api/taraz/finance/expenses/9/history');
       assert.equal(calls[4].url, '/api/taraz/finance/expenses/9/delete');
       assert.equal(calls[5].url, '/api/taraz/finance/expenses/9/restore');
-      assert.equal(calls[10].url, '/api/taraz/finance/item-costs?order_ids=101%2C102');
-      assert.equal(calls[11].url, '/api/taraz/finance/orders/101/costs');
-      assert.equal(calls[12].method, 'POST');
+      assert.equal(calls[8].url, '/api/taraz/finance/misc-income/13/delete');
+      assert.equal(calls[9].url, '/api/taraz/finance/misc-income/13/restore');
+      assert.equal(calls[12].url, '/api/taraz/finance/item-costs?order_ids=101%2C102');
+      assert.equal(calls[13].url, '/api/taraz/finance/orders/101/costs');
+      assert.equal(calls[14].method, 'POST');
     },
   );
 });
