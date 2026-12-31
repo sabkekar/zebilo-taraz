@@ -12,6 +12,7 @@ const googleServicesRoot = path.join(rootDir, 'google-services.json');
 const googleServicesAndroid = path.join(appDir, 'google-services.json');
 
 const CHANNEL_ID = 'zabilo_admin_orders';
+const ZEBILO_DEFAULT_CHANNEL_ID = 'zabilo_general_notifications';
 const ACCENT_COLOR = '#0F766E';
 const ICON_SOURCE = path.join(rootDir, 'public', 'pwa-512x512.png');
 
@@ -53,6 +54,14 @@ if (fs.existsSync(manifestPath)) {
     manifest = manifest.replace('<application', '<application android:supportsRtl="true"');
   }
 
+  // Match zebilo-push click_action ("ZABILO_OPEN_CONTENT") so tapping a notification while closed opens Taraz
+  if (!manifest.includes('ZABILO_OPEN_CONTENT')) {
+    manifest = manifest.replace(
+      '</activity>',
+      `            <intent-filter>\n                <action android:name="ZABILO_OPEN_CONTENT" />\n                <category android:name="android.intent.category.DEFAULT" />\n            </intent-filter>\n        </activity>`,
+    );
+  }
+
   const metaEntries = [
     {
       name: 'com.google.firebase.messaging.default_notification_channel_id',
@@ -74,7 +83,7 @@ if (fs.existsSync(manifestPath)) {
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Updated AndroidManifest.xml with push notification permissions and channel metadata.');
+  console.log('Updated AndroidManifest.xml with push notification permissions, ZABILO_OPEN_CONTENT intent-filter, and channel metadata.');
 }
 
 // 3. Create notification accent color resource & update Capacitor's ic_launcher_background.xml
@@ -175,7 +184,7 @@ if (fs.existsSync(activityMainPath)) {
   }
 }
 
-// 8. Install lightweight native Android bridge in MainActivity.java (battery exemption + native order notifications)
+// 8. Install lightweight native Android bridge in MainActivity.java (battery exemption + native order notifications + FCM cold-start order deep-link)
 const mainActivityPath = path.join(appDir, 'src', 'main', 'java', 'ir', 'zabilo', 'manager', 'MainActivity.java');
 if (fs.existsSync(path.dirname(mainActivityPath))) {
   const mainActivitySource = `package ir.zabilo.manager;
@@ -193,35 +202,103 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 import com.getcapacitor.BridgeActivity;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends BridgeActivity {
     private static final String CHANNEL_ID = "${CHANNEL_ID}";
+    private static final String ZEBILO_DEFAULT_CHANNEL_ID = "${ZEBILO_DEFAULT_CHANNEL_ID}";
+    private static final Pattern ORDER_QUERY_PATTERN = Pattern.compile("[?&]order=([0-9]+)");
+    private String pendingOrderId = "";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        ensureNotificationChannel();
+        ensureNotificationChannels();
+        capturePushOrderId(getIntent(), false);
         if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().addJavascriptInterface(new TarazNativeBridge(this), "TarazNative");
         }
     }
 
-    private void ensureNotificationChannel() {
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        capturePushOrderId(intent, true);
+    }
+
+    private void ensureNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager == null) return;
-            NotificationChannel existing = manager.getNotificationChannel(CHANNEL_ID);
-            if (existing == null) {
-                NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID,
-                    "سفارش‌های جدید ووکامرس",
-                    NotificationManager.IMPORTANCE_HIGH
-                );
-                channel.setDescription("اعلان فوری هنگام ثبت سفارش جدید در فروشگاه");
-                channel.enableVibration(true);
-                channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                manager.createNotificationChannel(channel);
+            createHighImportanceChannel(
+                manager,
+                CHANNEL_ID,
+                "سفارش‌های جدید ووکامرس",
+                "اعلان فوری هنگام ثبت سفارش جدید در فروشگاه"
+            );
+            // zebilo-push sends android.notification.channel_id = "zabilo_general_notifications" by default
+            createHighImportanceChannel(
+                manager,
+                ZEBILO_DEFAULT_CHANNEL_ID,
+                "اعلان‌های فوری فروشگاه زبیلو",
+                "کانال پیش‌فرض افزونه zebilo-push برای دریافت اعلان در حالت بسته بودن اپ"
+            );
+        }
+    }
+
+    private void createHighImportanceChannel(NotificationManager manager, String id, String name, String description) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        if (manager.getNotificationChannel(id) != null) return;
+        NotificationChannel channel = new NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription(description);
+        channel.enableVibration(true);
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        manager.createNotificationChannel(channel);
+    }
+
+    private String sanitizePositiveInt(Object raw) {
+        if (raw == null) return "";
+        String value = String.valueOf(raw).trim();
+        if (value.matches("^[1-9][0-9]{0,11}$")) {
+            return value;
+        }
+        return "";
+    }
+
+    private void capturePushOrderId(Intent intent, boolean dispatchImmediately) {
+        if (intent == null) return;
+        Bundle extras = intent.getExtras();
+        if (extras == null) return;
+
+        String orderId = sanitizePositiveInt(extras.get("order_id"));
+        if (orderId.isEmpty()) {
+            String type = extras.get("type") != null ? String.valueOf(extras.get("type")).trim() : "";
+            String targetId = sanitizePositiveInt(extras.get("target_id"));
+            if (!targetId.isEmpty() && ("new_order".equals(type) || "order".equals(type) || type.isEmpty())) {
+                orderId = targetId;
             }
+        }
+        if (orderId.isEmpty() && extras.get("url") != null) {
+            Matcher matcher = ORDER_QUERY_PATTERN.matcher(String.valueOf(extras.get("url")));
+            if (matcher.find()) {
+                orderId = sanitizePositiveInt(matcher.group(1));
+            }
+        }
+        if (orderId.isEmpty()) return;
+
+        pendingOrderId = orderId;
+        if (dispatchImmediately && getBridge() != null && getBridge().getWebView() != null) {
+            final String safeOrderId = orderId;
+            runOnUiThread(() -> {
+                if (getBridge() != null && getBridge().getWebView() != null) {
+                    getBridge().getWebView().evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('taraz:open-order',{detail:{orderId:" + safeOrderId + "}}));",
+                        null
+                    );
+                }
+            });
         }
     }
 
@@ -230,6 +307,13 @@ public class MainActivity extends BridgeActivity {
 
         TarazNativeBridge(MainActivity activity) {
             this.activity = activity;
+        }
+
+        @JavascriptInterface
+        public String consumePendingOrderId() {
+            String value = activity.pendingOrderId;
+            activity.pendingOrderId = "";
+            return value == null ? "" : value;
         }
 
         @JavascriptInterface
@@ -304,15 +388,18 @@ public class MainActivity extends BridgeActivity {
             try {
                 NotificationManager manager = (NotificationManager) activity.getSystemService(Context.NOTIFICATION_SERVICE);
                 if (manager == null) return;
-                activity.ensureNotificationChannel();
+                activity.ensureNotificationChannels();
 
                 String safeTitle = title == null ? "سفارش جدید ثبت شد" : title.substring(0, Math.min(title.length(), 120));
                 String safeBody = body == null ? "" : body.substring(0, Math.min(body.length(), 240));
 
                 Intent tapIntent = new Intent(activity, MainActivity.class);
+                tapIntent.setAction("ZABILO_OPEN_CONTENT");
                 tapIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 if (orderId > 0) {
                     tapIntent.putExtra("order_id", String.valueOf(orderId));
+                    tapIntent.putExtra("target_id", String.valueOf(orderId));
+                    tapIntent.putExtra("type", "new_order");
                 }
 
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
@@ -355,5 +442,5 @@ public class MainActivity extends BridgeActivity {
 }
 `;
   fs.writeFileSync(mainActivityPath, mainActivitySource, 'utf8');
-  console.log('Installed TarazNativeBridge in MainActivity.java for battery exemption and native notifications.');
+  console.log('Installed TarazNativeBridge in MainActivity.java for dual push channels, battery exemption, and cold-start order deep links.');
 }

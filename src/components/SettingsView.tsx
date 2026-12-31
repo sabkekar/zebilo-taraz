@@ -589,7 +589,7 @@ export function SettingsView({
           <div className="space-y-2.5 pt-2">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                این کد را در <span className="font-mono-code">wp-content/mu-plugins/taraz-admin-push.php</span> یا <span className="font-mono-code">functions.php</span> قالب فرزند قرار دهید:
+                در افزونه <span className="font-mono-code">taraz-wc-manager</span> نسخه <span className="font-mono-code">1.6.1</span> به بعد این هوک به‌صورت داخلی فعال است؛ فقط در صورت عدم نصب افزونه، کد زیر را در <span className="font-mono-code">wp-content/mu-plugins/taraz-admin-push.php</span> قرار دهید:
               </p>
               <button
                 type="button"

@@ -1,7 +1,57 @@
 export const MANAGER_PUSH_TOPIC = 'zabilo_admin_orders';
 export const MANAGER_PUSH_CHANNEL_ID = 'zabilo_admin_orders';
+export const ZEBILO_PLUGIN_CHANNEL_ID = 'zabilo_general_notifications';
 export const MANAGER_ANDROID_PACKAGE = 'ir.zabilo.manager';
 export const FCM_TOKEN_STORAGE_KEY = 'taraz_fcm_token_v1';
+
+export function extractOrderIdFromPushData(data: Record<string, unknown> | null | undefined): number | null {
+  if (!data || typeof data !== 'object') {
+    return null;
+  }
+
+  const directOrderId = Number(data.order_id);
+  if (Number.isInteger(directOrderId) && directOrderId > 0) {
+    return directOrderId;
+  }
+
+  const type = typeof data.type === 'string' ? data.type.trim().toLowerCase() : '';
+  const targetId = Number(data.target_id);
+  if (Number.isInteger(targetId) && targetId > 0 && (type === '' || type === 'new_order' || type === 'order')) {
+    return targetId;
+  }
+
+  const rawUrl = typeof data.url === 'string' ? data.url : '';
+  if (rawUrl) {
+    const match = rawUrl.match(/[?&]order=(\d+)/);
+    if (match) {
+      const fromUrl = Number(match[1]);
+      if (Number.isInteger(fromUrl) && fromUrl > 0) {
+        return fromUrl;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function consumePendingNativeOrderId(): number | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const bridge = (window as unknown as {
+    TarazNative?: { consumePendingOrderId?: () => string };
+  }).TarazNative;
+  if (!bridge?.consumePendingOrderId) {
+    return null;
+  }
+  try {
+    const raw = bridge.consumePendingOrderId();
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 interface CapacitorPluginHandle {
   remove: () => Promise<void>;
@@ -81,7 +131,7 @@ export async function registerTokenWithZebiloPlugin({
     fcm_token: fcmToken.trim(),
     device_id: `taraz-manager-${fcmToken.slice(0, 12)}`,
     platform: 'android',
-    app_version: '1.0.0',
+    app_version: '1.6.1',
     topic: MANAGER_PUSH_TOPIC,
   };
 
@@ -131,10 +181,23 @@ export async function initializeNativePushListeners(callbacks: {
   onOrderNotification: (orderId: number | null, title: string, body: string) => void;
   onOrderTap: (orderId: number | null) => void;
 }): Promise<() => void> {
+  const onOpenOrderEvent = (event: Event) => {
+    const detail = (event as CustomEvent<{ orderId?: number }>).detail;
+    const rawId = Number(detail?.orderId);
+    callbacks.onOrderTap(Number.isInteger(rawId) && rawId > 0 ? rawId : null);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('taraz:open-order', onOpenOrderEvent);
+  }
+
   const cap = getCapacitor();
   const push = cap?.Plugins?.PushNotifications;
   if (!cap?.isNativePlatform?.() || !push) {
-    return () => {};
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('taraz:open-order', onOpenOrderEvent);
+      }
+    };
   }
 
   const handles: CapacitorPluginHandle[] = [];
@@ -149,11 +212,24 @@ export async function initializeNativePushListeners(callbacks: {
         visibility: 1,
         vibration: true,
       });
+      // Match sabkekar/zebilo-push default channel_id so closed-app FCM alerts always pop with sound
+      await push.createChannel({
+        id: ZEBILO_PLUGIN_CHANNEL_ID,
+        name: 'اعلان‌های فوری فروشگاه زبیلو',
+        description: 'کانال پیش‌فرض افزونه zebilo-push برای دریافت اعلان در پس‌زمینه',
+        importance: 5,
+        visibility: 1,
+        vibration: true,
+      });
     }
 
     const perm = await push.requestPermissions();
     if (perm.receive !== 'granted') {
-      return () => {};
+      return () => {
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('taraz:open-order', onOpenOrderEvent);
+        }
+      };
     }
 
     const regHandle = await push.addListener('registration', (event) => {
@@ -167,8 +243,7 @@ export async function initializeNativePushListeners(callbacks: {
 
     const recvHandle = await push.addListener('pushNotificationReceived', (notification) => {
       const data = (notification.data ?? {}) as Record<string, unknown>;
-      const rawId = Number(data.target_id ?? data.order_id);
-      const orderId = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+      const orderId = extractOrderIdFromPushData(data);
       const title = typeof notification.title === 'string' ? notification.title : 'سفارش جدید ثبت شد';
       const body = typeof notification.body === 'string' ? notification.body : '';
       callbacks.onOrderNotification(orderId, title, body);
@@ -178,8 +253,7 @@ export async function initializeNativePushListeners(callbacks: {
     const actionHandle = await push.addListener('pushNotificationActionPerformed', (event) => {
       const notification = (event.notification ?? {}) as Record<string, unknown>;
       const data = (notification.data ?? {}) as Record<string, unknown>;
-      const rawId = Number(data.target_id ?? data.order_id);
-      const orderId = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+      const orderId = extractOrderIdFromPushData(data);
       callbacks.onOrderTap(orderId);
     });
     handles.push(actionHandle);
@@ -190,6 +264,9 @@ export async function initializeNativePushListeners(callbacks: {
   }
 
   return () => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('taraz:open-order', onOpenOrderEvent);
+    }
     for (const h of handles) {
       void h.remove();
     }
@@ -240,68 +317,77 @@ export async function showBrowserNotification(
 export const ZEBILO_PUSH_WP_SNIPPET = `<?php
 /**
  * اعلان فوری سفارش جدید برای اپلیکیشن مدیر فروشگاه (تراز / ir.zabilo.manager)
- * این کد را در functions.php قالب فرزند یا به صورت افزونه کوچک (mu-plugin) قرار دهید.
- * از تنظیمات Firebase موجود در افزونه zabilo-push-notifications استفاده می‌کند.
+ * نکته: این کد در نسخه ۱.۶.۱ به بعد افزونه taraz-wc-manager به‌صورت داخلی فعال است.
+ * فقط در صورتی که از افزونه تراز استفاده نمی‌کنید، آن را در wp-content/mu-plugins/taraz-admin-push.php قرار دهید.
  */
 add_action( 'woocommerce_checkout_order_processed', 'taraz_notify_admin_new_order', 20, 1 );
-add_action( 'woocommerce_new_order', 'taraz_notify_admin_new_order', 20, 1 );
+add_action( 'woocommerce_store_api_checkout_order_processed', 'taraz_notify_admin_new_order', 20, 1 );
 add_action( 'woocommerce_payment_complete', 'taraz_notify_admin_new_order', 20, 1 );
+add_action( 'woocommerce_order_status_processing', 'taraz_notify_admin_new_order', 20, 1 );
+add_action( 'woocommerce_order_status_on-hold', 'taraz_notify_admin_new_order', 20, 1 );
 
-function taraz_notify_admin_new_order( $order_id ) {
-    if ( ! $order_id || ! function_exists( 'wc_get_order' ) ) {
+function taraz_notify_admin_new_order( $order_or_id ) {
+    static $sent_in_request = array();
+    $order_id = is_object( $order_or_id ) && method_exists( $order_or_id, 'get_id' )
+        ? (int) $order_or_id->get_id()
+        : absint( $order_or_id );
+
+    if ( ! $order_id || isset( $sent_in_request[ $order_id ] ) || ! function_exists( 'wc_get_order' ) ) {
         return;
     }
     $order = wc_get_order( $order_id );
-    if ( ! $order ) {
+    if ( ! $order instanceof WC_Order || $order->get_meta( '_taraz_admin_push_sent' ) ) {
         return;
     }
-    // جلوگیری از ارسال تکراری اعلان برای یک سفارش
-    if ( $order->get_meta( '_taraz_admin_push_sent' ) ) {
+    if ( (float) $order->get_total() <= 0 && (int) $order->get_item_count() <= 0 ) {
         return;
     }
-    if ( ! class_exists( 'Zabilo_Push_FCM' ) ) {
+    if ( ! class_exists( 'Zabilo_Push_FCM' ) || ! method_exists( 'Zabilo_Push_FCM', 'send' ) ) {
         return;
     }
 
     global $wpdb;
-    $table = $wpdb->prefix . 'zabilo_push_devices';
+    $table  = $wpdb->prefix . 'zabilo_push_devices';
+    $exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+    if ( $exists !== $table ) {
+        return;
+    }
     $tokens = $wpdb->get_col(
         $wpdb->prepare(
             "SELECT fcm_token FROM {$table} WHERE topic = %s AND is_active = 1",
             '${MANAGER_PUSH_TOPIC}'
         )
     );
+    if ( empty( $tokens ) ) {
+        return;
+    }
 
+    $sent_in_request[ $order_id ] = true;
     $customer = trim( $order->get_billing_first_name() . ' ' . $order->get_billing_last_name() );
     $total    = number_format_i18n( (float) $order->get_total() ) . ' ' . $order->get_currency();
     $title    = sprintf( 'سفارش جدید #%s', $order->get_order_number() );
     $body     = sprintf( '%s — مبلغ: %s (%s)', $customer ?: 'مشتری مهمان', $total, $order->get_billing_city() );
 
-    $payload = array(
-        'title' => $title,
-        'body'  => $body,
-        'data'  => array(
-            'type'      => 'new_order',
-            'target_id' => (string) $order->get_id(),
-            'order_id'  => (string) $order->get_id(),
-            'url'       => '/?order=' . $order->get_id(),
-        ),
-    );
-
-    if ( ! empty( $tokens ) ) {
-        foreach ( $tokens as $token ) {
-            Zabilo_Push_FCM::send( array_merge( $payload, array(
-                'target_type'  => 'token',
-                'target_value' => $token,
-            ) ) );
+    $sent = 0;
+    foreach ( array_unique( $tokens ) as $token ) {
+        $res = Zabilo_Push_FCM::send( array(
+            'title'        => $title,
+            'body'         => $body,
+            'target_type'  => 'token',
+            'target_value' => $token,
+            'data'         => array(
+                'type'      => 'new_order',
+                'target_id' => (string) $order->get_id(),
+                'url'       => '/?order=' . $order->get_id(),
+            ),
+        ) );
+        if ( is_array( $res ) && ! empty( $res['sent'] ) ) {
+            $sent += (int) $res['sent'];
         }
-    } else {
-        Zabilo_Push_FCM::send( array_merge( $payload, array(
-            'target_type'  => 'topic',
-            'target_value' => '${MANAGER_PUSH_TOPIC}',
-        ) ) );
     }
 
-    $order->update_meta_data( '_taraz_admin_push_sent', current_time( 'mysql' ) );
-    $order->save();
+    if ( $sent > 0 ) {
+        $order->update_meta_data( '_taraz_admin_push_sent', current_time( 'mysql' ) );
+        $order->save_meta_data();
+    }
 }`;

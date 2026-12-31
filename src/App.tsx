@@ -179,6 +179,7 @@ import {
 } from './lib/tarazClient';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
+  consumePendingNativeOrderId,
   getSavedFcmToken,
   initializeNativePushListeners,
   registerTokenWithZebiloPlugin,
@@ -455,13 +456,15 @@ export default function App() {
     setToast({ message, tone });
   };
 
-  // Handle ?order=ID deep links (e.g., from push notification tap)
+  // Handle ?order=ID deep links and cold-start native notification taps
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const rawOrder = Number(params.get('order'));
-    if (Number.isInteger(rawOrder) && rawOrder > 0) {
+    const nativeOrder = consumePendingNativeOrderId();
+    const targetOrder = Number.isInteger(rawOrder) && rawOrder > 0 ? rawOrder : nativeOrder;
+    if (targetOrder) {
       setActiveTab('orders');
-      setSelectedOrderId(rawOrder);
+      setSelectedOrderId(targetOrder);
     }
   }, []);
 
