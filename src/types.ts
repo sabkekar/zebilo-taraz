@@ -712,3 +712,139 @@ export interface ProcurementReportSummary {
   unsettledInvoiceCount: number;
   activeSupplierCount: number;
 }
+
+// --- Stage 5: Internal Warehouse Ledger, Waste/Discrepancies & WC Reconciliation ---
+
+export type InventoryMovementType =
+  | 'purchase_in'
+  | 'purchase_reversal'
+  | 'order_out'
+  | 'return_in'
+  | 'waste_out'
+  | 'adjustment_in'
+  | 'adjustment_out';
+
+export type InventoryMovementDirection = 'in' | 'out';
+
+export type InventoryReferenceType =
+  | 'purchase'
+  | 'order'
+  | 'issue'
+  | 'manual'
+  | 'correction';
+
+export type InventoryMovementStatus = 'posted' | 'reversed';
+
+export type InventoryIssueType =
+  | 'damaged'
+  | 'expired'
+  | 'shortage'
+  | 'count_mismatch'
+  | 'entry_error'
+  | 'other';
+
+export type InventoryIssueStatus =
+  | 'open'
+  | 'investigating'
+  | 'resolved'
+  | 'dismissed';
+
+export interface InventoryMovement {
+  id: number;
+  wcProductId: number | null;
+  productName: string;
+  sku: string;
+  movementType: InventoryMovementType;
+  direction: InventoryMovementDirection;
+  quantity: number;
+  movementDate: string; // ISO UTC
+  movementDay: string; // YYYY-MM-DD (store timezone)
+  referenceType: InventoryReferenceType;
+  referenceId: number | null;
+  referenceCode: string;
+  reversesMovementId: number | null;
+  status: InventoryMovementStatus;
+  notes: string;
+  version: number;
+  createdBy: number;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InventoryIssue {
+  id: number;
+  wcProductId: number | null;
+  productName: string;
+  sku: string;
+  issueType: InventoryIssueType;
+  quantity: number;
+  description: string;
+  attachmentId: number | null;
+  attachmentUrl: string;
+  status: InventoryIssueStatus;
+  resolutionNote: string;
+  linkedMovementId: number | null;
+  reportedAt: string;
+  resolvedBy: number | null;
+  resolvedByName: string | null;
+  resolvedAt: string | null;
+  version: number;
+  createdBy: number;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OkalaSyncRun {
+  id: number;
+  status: 'success' | 'partial' | 'error' | string;
+  startedAt: string;
+  finishedAt: string | null;
+  nextExpectedAt: string | null;
+  checkedCount: number;
+  updatedCount: number;
+  stockChangedCount: number;
+  errorCount: number;
+  summaryText: string;
+}
+
+export interface InventoryReconciliationRow {
+  wcProductId: number;
+  productName: string;
+  sku: string;
+  category: string;
+  internalStock: number;
+  wcStock: number | null;
+  variance: number | null; // internalStock - wcStock
+  totalIn: number;
+  totalOut: number;
+  wasteQty: number;
+  issueCount: number;
+  lastMovementAt: string | null;
+  salesUnitsInWindow: number;
+  hasMovement: boolean;
+}
+
+export interface InventoryDailyPoint {
+  dateKey: string;
+  label: string;
+  inQty: number;
+  outQty: number;
+  wasteQty: number;
+  netQty: number;
+  movementCount: number;
+}
+
+export interface InventoryOverviewSummary {
+  totalInQty: number;
+  totalOutQty: number;
+  totalWasteQty: number;
+  totalReturnQty: number;
+  discrepancyCount: number;
+  openIssueCount: number;
+  zeroMovementCount: number;
+  slowMovingCount: number;
+  totalMovementsCount: number;
+}
+

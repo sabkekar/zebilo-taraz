@@ -8,7 +8,7 @@ export type AllowedProxyMethod = 'GET' | 'POST';
 
 export interface TarazProxyRouteMatch {
   allowed: true;
-  group: 'tasks' | 'orders' | 'order-ops' | 'finance' | 'procurement';
+  group: 'tasks' | 'orders' | 'order-ops' | 'finance' | 'procurement' | 'inventory' | 'okala';
   method: AllowedProxyMethod;
   subPath: string;
 }
@@ -52,6 +52,20 @@ const PROC_PAYMENTS_RE = /^\/procurement\/payments$/;
 const PROC_PAYMENT_DELETE_RE = new RegExp(`^/procurement/payments/${POSITIVE_ID_RE}/delete$`);
 const PROC_COST_HISTORY_RE = /^\/procurement\/product-cost-history$/;
 const PROC_APPLY_COSTS_RE = /^\/procurement\/apply-costs-to-orders$/;
+
+const INV_MOVEMENTS_RE = /^\/inventory\/movements$/;
+const INV_MOVEMENT_REVERSE_RE = new RegExp(`^/inventory/movements/${POSITIVE_ID_RE}/reverse$`);
+const INV_MOVEMENT_HISTORY_RE = new RegExp(`^/inventory/movements/${POSITIVE_ID_RE}/history$`);
+const INV_PURCHASE_RECEIVE_RE = new RegExp(`^/inventory/purchases/${POSITIVE_ID_RE}/receive$`);
+const INV_PURCHASE_REVERSE_RE = new RegExp(`^/inventory/purchases/${POSITIVE_ID_RE}/reverse$`);
+const INV_ORDER_DISPATCH_RE = new RegExp(`^/inventory/orders/${POSITIVE_ID_RE}/dispatch$`);
+const INV_ORDER_RETURN_RE = new RegExp(`^/inventory/orders/${POSITIVE_ID_RE}/return$`);
+const INV_ISSUES_RE = /^\/inventory\/issues$/;
+const INV_ISSUE_UPLOAD_RE = /^\/inventory\/issues\/upload$/;
+const INV_ISSUE_ID_RE = new RegExp(`^/inventory/issues/${POSITIVE_ID_RE}$`);
+const INV_ISSUE_HISTORY_RE = new RegExp(`^/inventory/issues/${POSITIVE_ID_RE}/history$`);
+const INV_RECONCILIATION_RE = /^\/inventory\/reconciliation$/;
+const OKALA_RUNS_RE = /^\/okala\/runs$/;
 
 const UNSAFE_PATH_RE = /(?:\.\.|\\|%|\s|\/\/|\?|#|\0)/;
 
@@ -167,6 +181,42 @@ export function matchTarazProxyRoute(rawMethod: string, rawSubPath: string): Tar
   ) {
     return method === 'POST'
       ? { allowed: true, group: 'procurement', method: 'POST', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  // Strict read-only Okala sync runs endpoint (never exposes POST /okala/report).
+  if (OKALA_RUNS_RE.test(subPath)) {
+    return method === 'GET'
+      ? { allowed: true, group: 'okala', method: 'GET', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  // Strict Stage 5 internal warehouse inventory endpoints.
+  if (
+    INV_MOVEMENT_HISTORY_RE.test(subPath) ||
+    INV_ISSUE_HISTORY_RE.test(subPath) ||
+    INV_RECONCILIATION_RE.test(subPath)
+  ) {
+    return method === 'GET'
+      ? { allowed: true, group: 'inventory', method: 'GET', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  if (INV_MOVEMENTS_RE.test(subPath) || INV_ISSUES_RE.test(subPath)) {
+    return { allowed: true, group: 'inventory', method, subPath };
+  }
+
+  if (
+    INV_MOVEMENT_REVERSE_RE.test(subPath) ||
+    INV_PURCHASE_RECEIVE_RE.test(subPath) ||
+    INV_PURCHASE_REVERSE_RE.test(subPath) ||
+    INV_ORDER_DISPATCH_RE.test(subPath) ||
+    INV_ORDER_RETURN_RE.test(subPath) ||
+    INV_ISSUE_UPLOAD_RE.test(subPath) ||
+    INV_ISSUE_ID_RE.test(subPath)
+  ) {
+    return method === 'POST'
+      ? { allowed: true, group: 'inventory', method: 'POST', subPath }
       : { allowed: false, reason: 'method_not_allowed' };
   }
 

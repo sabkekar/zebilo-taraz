@@ -70,7 +70,8 @@ test('matchTarazProxyRoute preserves /tasks and blocks forbidden endpoints and t
   // Non-allowlisted WP endpoints
   assert.equal(matchTarazProxyRoute('GET', '/backup/export').allowed, false);
   assert.equal(matchTarazProxyRoute('POST', '/okala/report').allowed, false);
-  assert.equal(matchTarazProxyRoute('GET', '/okala/runs').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/okala/runs').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/okala/runs').allowed, false);
   assert.equal(matchTarazProxyRoute('POST', '/auth/login').allowed, false);
   assert.equal(matchTarazProxyRoute('POST', '/products/update').allowed, false);
 
@@ -307,3 +308,48 @@ test('matchTarazProxyRoute allows exact Stage 4 /procurement routes and methods 
   assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases/0').allowed, false);
   assert.equal(matchTarazProxyRoute('POST', '/procurement/../okala/report').allowed, false);
 });
+
+test('matchTarazProxyRoute allows exact Stage 5 /inventory routes and read-only GET /okala/runs only', () => {
+  assert.deepEqual(matchTarazProxyRoute('GET', '/inventory/movements'), {
+    allowed: true,
+    group: 'inventory',
+    method: 'GET',
+    subPath: '/inventory/movements',
+  });
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/movements').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/movements/15/reverse').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/movements/15/reverse').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/movements/15/history').allowed, true);
+  assert.equal(matchTarazProxyRoute('DELETE', '/inventory/movements/15').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/purchases/101/receive').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/purchases/101/receive').allowed, false);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/purchases/101/reverse').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/orders/5448/dispatch').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/orders/5448/return').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/orders/5448/dispatch').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/issues').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/issues').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/issues/7').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/issues/7/history').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/issues/upload').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/issues/upload').allowed, false);
+  assert.equal(matchTarazProxyRoute('DELETE', '/inventory/issues/7').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/reconciliation').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/inventory/reconciliation').allowed, false);
+
+  assert.deepEqual(matchTarazProxyRoute('GET', '/okala/runs'), {
+    allowed: true,
+    group: 'okala',
+    method: 'GET',
+    subPath: '/okala/runs',
+  });
+  // External Okala report webhook must NEVER be exposed through the app proxy
+  assert.equal(matchTarazProxyRoute('POST', '/okala/report').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/okala/report').allowed, false);
+  assert.equal(matchTarazProxyRoute('POST', '/okala/runs').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/inventory/unknown').allowed, false);
+});
+

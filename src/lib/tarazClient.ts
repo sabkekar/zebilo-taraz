@@ -4,7 +4,16 @@ import type {
   FinanceHistoryEntry,
   FinanceMiscIncome,
   FinancePeriodSummary,
+  InventoryIssue,
+  InventoryIssueStatus,
+  InventoryIssueType,
+  InventoryMovement,
+  InventoryMovementDirection,
+  InventoryMovementType,
+  InventoryReconciliationRow,
+  InventoryReferenceType,
   MiscIncomeCategory,
+  OkalaSyncRun,
   Order,
   OrderExtraCosts,
   OrderFulfillmentType,
@@ -1127,3 +1136,304 @@ export async function applyPurchaseCostsToOrders(
     body: { clientRequestId: idem },
   });
 }
+
+// --- Stage 5: Internal Warehouse Ledger, Waste/Discrepancies & Reconciliation Client ---
+
+export interface InventoryMovementsQuery {
+  productId?: number;
+  movementType?: InventoryMovementType | 'all';
+  direction?: InventoryMovementDirection | 'all';
+  referenceType?: InventoryReferenceType | 'all';
+  referenceId?: number;
+  dateFrom?: string;
+  dateTo?: string;
+  search?: string;
+  limit?: number;
+}
+
+export interface InventoryMovementCreatePayload {
+  wcProductId?: number | null;
+  productName: string;
+  sku?: string;
+  movementType: Exclude<InventoryMovementType, 'purchase_reversal'>;
+  quantity: number;
+  movementDate?: string;
+  referenceType?: InventoryReferenceType;
+  referenceId?: number | null;
+  referenceCode?: string;
+  notes?: string;
+}
+
+export interface InventoryIssueCreatePayload {
+  wcProductId?: number | null;
+  productName: string;
+  sku?: string;
+  issueType: InventoryIssueType;
+  quantity: number;
+  description: string;
+  attachmentId?: number | null;
+  attachmentUrl?: string;
+  adjustmentMovementType?: 'waste_out' | 'adjustment_out' | 'adjustment_in' | '';
+}
+
+export interface InventoryIssueUpdatePayload {
+  expectedVersion?: number;
+  status?: InventoryIssueStatus;
+  resolutionNote?: string;
+  adjustmentMovementType?: 'waste_out' | 'adjustment_out' | 'adjustment_in' | '';
+}
+
+export interface InventoryReconciliationResponse {
+  ok: boolean;
+  observedAt: string;
+  lastOkalaRun: OkalaSyncRun | null;
+  items: Array<{
+    wcProductId: number;
+    productName: string;
+    sku: string;
+    internalStock: number;
+    wcStock: number | null;
+    variance: number | null;
+    totalIn: number;
+    totalOut: number;
+    wasteQty: number;
+    issueCount: number;
+    lastMovementAt: string | null;
+  }>;
+}
+
+export async function fetchInventoryMovements(
+  connection: StoreConnection,
+  query: InventoryMovementsQuery = {},
+): Promise<InventoryMovement[]> {
+  const qs = buildQueryString({
+    product_id: query.productId,
+    movement_type: query.movementType && query.movementType !== 'all' ? query.movementType : undefined,
+    direction: query.direction && query.direction !== 'all' ? query.direction : undefined,
+    reference_type: query.referenceType && query.referenceType !== 'all' ? query.referenceType : undefined,
+    reference_id: query.referenceId,
+    date_from: query.dateFrom,
+    date_to: query.dateTo,
+    search: query.search?.trim() || undefined,
+    limit: query.limit,
+  });
+  const res = await tarazApiRequest<{ ok: boolean; movements: InventoryMovement[] }>(
+    connection,
+    `/inventory/movements${qs}`,
+  );
+  return Array.isArray(res.movements) ? res.movements : [];
+}
+
+export async function createInventoryMovement(
+  connection: StoreConnection,
+  payload: InventoryMovementCreatePayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; movement: InventoryMovement }> {
+  const idem = idempotencyKey || generateClientRequestId('invm');
+  return tarazApiRequest(connection, '/inventory/movements', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function reverseInventoryMovement(
+  connection: StoreConnection,
+  movementId: number,
+  reason: string,
+  expectedVersion?: number,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; original: InventoryMovement; reversal: InventoryMovement }> {
+  const safeId = assertPositiveId(movementId, 'گردش انبار');
+  const idem = idempotencyKey || generateClientRequestId('invrev');
+  return tarazApiRequest(connection, `/inventory/movements/${safeId}/reverse`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: {
+      reason,
+      ...(expectedVersion ? { expectedVersion } : {}),
+      clientRequestId: idem,
+    },
+  });
+}
+
+export async function fetchInventoryMovementHistory(
+  connection: StoreConnection,
+  movementId: number,
+): Promise<FinanceHistoryEntry[]> {
+  const safeId = assertPositiveId(movementId, 'گردش انبار');
+  const res = await tarazApiRequest<{ ok: boolean; history: FinanceHistoryEntry[] }>(
+    connection,
+    `/inventory/movements/${safeId}/history`,
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function receivePurchaseToWarehouse(
+  connection: StoreConnection,
+  purchaseId: number,
+  payload: { movementDate?: string; notes?: string } = {},
+  idempotencyKey?: string,
+): Promise<{
+  ok: boolean;
+  purchaseId: number;
+  createdCount: number;
+  alreadyReceivedCount: number;
+  movements: InventoryMovement[];
+}> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const idem = idempotencyKey || generateClientRequestId('invpur');
+  return tarazApiRequest(connection, `/inventory/purchases/${safeId}/receive`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function reversePurchaseReceiptInWarehouse(
+  connection: StoreConnection,
+  purchaseId: number,
+  reason: string,
+): Promise<{ ok: boolean; reversedCount: number; movements: InventoryMovement[] }> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const idem = generateClientRequestId('invprev');
+  return tarazApiRequest(connection, `/inventory/purchases/${safeId}/reverse`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { reason, clientRequestId: idem },
+  });
+}
+
+export async function dispatchOrderFromWarehouse(
+  connection: StoreConnection,
+  orderId: number,
+  payload: { movementDate?: string; notes?: string } = {},
+  idempotencyKey?: string,
+): Promise<{
+  ok: boolean;
+  orderId: number;
+  createdCount: number;
+  alreadyDispatchedCount: number;
+  movements: InventoryMovement[];
+}> {
+  const safeId = assertPositiveId(orderId, 'سفارش');
+  const idem = idempotencyKey || generateClientRequestId('invord');
+  return tarazApiRequest(connection, `/inventory/orders/${safeId}/dispatch`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function returnOrderItemToWarehouse(
+  connection: StoreConnection,
+  orderId: number,
+  payload: { wcProductId?: number | null; productName: string; sku?: string; quantity: number; notes?: string },
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; movement: InventoryMovement }> {
+  const safeId = assertPositiveId(orderId, 'سفارش');
+  const idem = idempotencyKey || generateClientRequestId('invret');
+  return tarazApiRequest(connection, `/inventory/orders/${safeId}/return`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function fetchInventoryIssues(
+  connection: StoreConnection,
+  query: { status?: InventoryIssueStatus | 'all'; issueType?: InventoryIssueType | 'all'; productId?: number } = {},
+): Promise<InventoryIssue[]> {
+  const qs = buildQueryString({
+    status: query.status && query.status !== 'all' ? query.status : undefined,
+    issue_type: query.issueType && query.issueType !== 'all' ? query.issueType : undefined,
+    product_id: query.productId,
+  });
+  const res = await tarazApiRequest<{ ok: boolean; issues: InventoryIssue[] }>(
+    connection,
+    `/inventory/issues${qs}`,
+  );
+  return Array.isArray(res.issues) ? res.issues : [];
+}
+
+export async function createInventoryIssue(
+  connection: StoreConnection,
+  payload: InventoryIssueCreatePayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; issue: InventoryIssue }> {
+  const idem = idempotencyKey || generateClientRequestId('invis');
+  return tarazApiRequest(connection, '/inventory/issues', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function updateInventoryIssue(
+  connection: StoreConnection,
+  issueId: number,
+  payload: InventoryIssueUpdatePayload,
+): Promise<{ ok: boolean; issue: InventoryIssue }> {
+  const safeId = assertPositiveId(issueId, 'مورد ضایعات');
+  const idem = generateClientRequestId('invisu');
+  return tarazApiRequest(connection, `/inventory/issues/${safeId}`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function fetchInventoryIssueHistory(
+  connection: StoreConnection,
+  issueId: number,
+): Promise<FinanceHistoryEntry[]> {
+  const safeId = assertPositiveId(issueId, 'مورد ضایعات');
+  const res = await tarazApiRequest<{ ok: boolean; history: FinanceHistoryEntry[] }>(
+    connection,
+    `/inventory/issues/${safeId}/history`,
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function uploadInventoryIssueImage(
+  connection: StoreConnection,
+  dataUrl: string,
+): Promise<{ ok: boolean; attachmentId: number; attachmentUrl: string }> {
+  return tarazApiRequest(connection, '/inventory/issues/upload', {
+    method: 'POST',
+    body: { dataUrl },
+  });
+}
+
+export async function fetchInventoryReconciliation(
+  connection: StoreConnection,
+): Promise<InventoryReconciliationResponse> {
+  return tarazApiRequest<InventoryReconciliationResponse>(connection, '/inventory/reconciliation');
+}
+
+export async function fetchOkalaRuns(
+  connection: StoreConnection,
+  limit = 10,
+): Promise<OkalaSyncRun[]> {
+  const res = await tarazApiRequest<{ ok: boolean; runs: Array<Record<string, unknown>> }>(
+    connection,
+    `/okala/runs?limit=${Math.max(1, Math.min(50, Math.floor(limit)))}`,
+  );
+  if (!Array.isArray(res.runs)) return [];
+  return res.runs.map((r) => ({
+    id: Number(r.id) || 0,
+    status: String(r.status ?? 'unknown'),
+    startedAt: String(r.started_at ?? r.startedAt ?? ''),
+    finishedAt: r.finished_at || r.finishedAt ? String(r.finished_at ?? r.finishedAt) : null,
+    nextExpectedAt:
+      r.next_expected_at || r.nextExpectedAt ? String(r.next_expected_at ?? r.nextExpectedAt) : null,
+    checkedCount: Number(r.checked_count ?? r.checkedCount) || 0,
+    updatedCount: Number(r.updated_count ?? r.updatedCount) || 0,
+    stockChangedCount: Number(r.stock_changed_count ?? r.stockChangedCount) || 0,
+    errorCount: Number(r.error_count ?? r.errorCount) || 0,
+    summaryText: String(r.summary_text ?? r.summaryText ?? ''),
+  }));
+}
+
+export type { InventoryReconciliationRow };
+

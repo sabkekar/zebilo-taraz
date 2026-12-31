@@ -137,6 +137,8 @@ interface ProcurementWorkspaceProps {
   ) => Promise<boolean>;
   onDeletePayment: (payment: SupplierPayment) => Promise<void>;
   onApplyCostsToOrders: () => Promise<number>;
+  receivedPurchaseIds?: Set<number>;
+  onReceivePurchaseToWarehouse?: (purchase: PurchaseInvoice) => Promise<void>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -210,6 +212,8 @@ export function ProcurementWorkspace({
   onCreatePayment,
   onDeletePayment,
   onApplyCostsToOrders,
+  receivedPurchaseIds,
+  onReceivePurchaseToWarehouse,
   onNotify,
 }: ProcurementWorkspaceProps) {
   const todayKey = useMemo(() => getLocalDayKey(new Date()), []);
@@ -2001,6 +2005,8 @@ export function ProcurementWorkspace({
           await onChangePurchaseStatus(inv, next);
         }}
         onViewHistory={(inv) => void handleOpenPurchaseHistory(inv)}
+        isReceived={detailPurchase ? receivedPurchaseIds?.has(detailPurchase.id) ?? false : false}
+        onReceiveToWarehouse={onReceivePurchaseToWarehouse}
       />
       <ProcurementHistoryModal
         open={historyModal.open}

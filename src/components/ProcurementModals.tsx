@@ -5,6 +5,7 @@ import {
   Edit3,
   History,
   Info,
+  PackageCheck,
   Save,
   Trash2,
   X,
@@ -507,6 +508,8 @@ interface PurchaseDetailModalProps {
   onDeletePayment: (payment: SupplierPayment) => Promise<void>;
   onChangeStatus: (purchase: PurchaseInvoice, nextStatus: PurchaseStatus) => Promise<void>;
   onViewHistory: (purchase: PurchaseInvoice) => void;
+  isReceived?: boolean;
+  onReceiveToWarehouse?: (purchase: PurchaseInvoice) => Promise<void>;
 }
 
 export function PurchaseDetailModal({
@@ -522,6 +525,8 @@ export function PurchaseDetailModal({
   onDeletePayment,
   onChangeStatus,
   onViewHistory,
+  isReceived = false,
+  onReceiveToWarehouse,
 }: PurchaseDetailModalProps) {
   if (!open || !purchase) return null;
 
@@ -731,6 +736,17 @@ export function PurchaseDetailModal({
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 تأیید و نهایی‌سازی
+              </button>
+            )}
+            {(purchase.status === 'confirmed' || purchase.status === 'paid') && onReceiveToWarehouse && (
+              <button
+                type="button"
+                disabled={isReceived}
+                onClick={() => void onReceiveToWarehouse(purchase)}
+                className="h-9 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <PackageCheck className="h-3.5 w-3.5" />
+                {isReceived ? 'رسید انبار ثبت شده' : 'ایجاد رسید ورود انبار'}
               </button>
             )}
             {isOwner && purchase.status !== 'cancelled' && (

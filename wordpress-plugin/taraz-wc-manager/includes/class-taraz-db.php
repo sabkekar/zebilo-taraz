@@ -11,7 +11,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! defined( 'TARAZ_DB_VERSION' ) ) {
-	define( 'TARAZ_DB_VERSION', '1.5.0' );
+	define( 'TARAZ_DB_VERSION', '1.6.0' );
 }
 
 /**
@@ -110,6 +110,8 @@ function taraz_db_migrate() {
 	$t_purchases      = taraz_table( 'purchases' );
 	$t_purchase_items = taraz_table( 'purchase_items' );
 	$t_sup_payments   = taraz_table( 'supplier_payments' );
+	$t_inv_movements  = taraz_table( 'inventory_movements' );
+	$t_inv_issues     = taraz_table( 'inventory_issues' );
 
 	$previous_version = (string) get_option( 'taraz_db_version', '0.0.0' );
 
@@ -465,6 +467,68 @@ CREATE TABLE {$t_sup_payments} (
 	KEY payment_date (payment_date),
 	KEY deleted_at (deleted_at)
 ) {$charset_collate};
+
+CREATE TABLE {$t_inv_movements} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	wc_product_id bigint(20) unsigned DEFAULT NULL,
+	product_name varchar(255) NOT NULL,
+	sku varchar(100) DEFAULT NULL,
+	movement_type varchar(32) NOT NULL,
+	direction varchar(8) NOT NULL,
+	quantity decimal(12,3) NOT NULL DEFAULT 0.000,
+	movement_date datetime NOT NULL,
+	movement_day date NOT NULL,
+	reference_type varchar(32) NOT NULL DEFAULT 'manual',
+	reference_id bigint(20) unsigned DEFAULT NULL,
+	reference_code varchar(100) DEFAULT NULL,
+	reference_line_key varchar(140) DEFAULT NULL,
+	reverses_movement_id bigint(20) unsigned DEFAULT NULL,
+	status varchar(16) NOT NULL DEFAULT 'posted',
+	notes text DEFAULT NULL,
+	idempotency_key varchar(100) DEFAULT NULL,
+	version int(10) unsigned NOT NULL DEFAULT 1,
+	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	UNIQUE KEY idempotency_key (idempotency_key),
+	UNIQUE KEY reference_line_key (reference_line_key),
+	KEY wc_product_id (wc_product_id),
+	KEY movement_type (movement_type),
+	KEY movement_day (movement_day),
+	KEY reference_lookup (reference_type, reference_id),
+	KEY status (status)
+) {$charset_collate};
+
+CREATE TABLE {$t_inv_issues} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	wc_product_id bigint(20) unsigned DEFAULT NULL,
+	product_name varchar(255) NOT NULL,
+	sku varchar(100) DEFAULT NULL,
+	issue_type varchar(32) NOT NULL,
+	quantity decimal(12,3) NOT NULL DEFAULT 0.000,
+	description text NOT NULL,
+	attachment_id bigint(20) unsigned DEFAULT NULL,
+	attachment_url varchar(500) DEFAULT NULL,
+	status varchar(24) NOT NULL DEFAULT 'open',
+	resolution_note text DEFAULT NULL,
+	linked_movement_id bigint(20) unsigned DEFAULT NULL,
+	reported_at datetime NOT NULL,
+	resolved_by bigint(20) unsigned DEFAULT NULL,
+	resolved_at datetime DEFAULT NULL,
+	idempotency_key varchar(100) DEFAULT NULL,
+	version int(10) unsigned NOT NULL DEFAULT 1,
+	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	updated_by bigint(20) unsigned DEFAULT NULL,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	UNIQUE KEY idempotency_key (idempotency_key),
+	KEY wc_product_id (wc_product_id),
+	KEY issue_type (issue_type),
+	KEY status (status),
+	KEY reported_at (reported_at)
+) {$charset_collate};
 ";
 
 	dbDelta( $sql );
@@ -555,6 +619,13 @@ CREATE TABLE {$t_sup_payments} (
 	foreach ( array( $t_suppliers, $t_purchases, $t_purchase_items, $t_sup_payments ) as $proc_table ) {
 		if ( ! taraz_db_table_exists( $proc_table ) ) {
 			$errors[] = "Table missing after dbDelta: {$proc_table}";
+		}
+	}
+
+	// Stage 5 verification of additive inventory ledger & issues tables (1.5.0 -> 1.6.0).
+	foreach ( array( $t_inv_movements, $t_inv_issues ) as $inv_table ) {
+		if ( ! taraz_db_table_exists( $inv_table ) ) {
+			$errors[] = "Table missing after dbDelta: {$inv_table}";
 		}
 	}
 
@@ -660,6 +731,8 @@ function taraz_db_get_table_engines() {
 		'purchases',
 		'purchase_items',
 		'supplier_payments',
+		'inventory_movements',
+		'inventory_issues',
 	);
 	$table_map = array();
 	foreach ( $suffixes as $suffix ) {
@@ -1277,6 +1350,8 @@ function taraz_export_backup_data() {
 		'purchases',
 		'purchase_items',
 		'supplier_payments',
+		'inventory_movements',
+		'inventory_issues',
 		'audit_logs',
 	);
 

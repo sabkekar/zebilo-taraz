@@ -36,10 +36,25 @@ import {
   restoreFinanceExpense,
   saveOrderCosts,
   updateFinanceExpense,
+  createInventoryIssue,
+  createInventoryMovement,
+  dispatchOrderFromWarehouse,
+  fetchInventoryIssueHistory,
+  fetchInventoryIssues,
+  fetchInventoryMovementHistory,
+  fetchInventoryMovements,
+  fetchInventoryReconciliation,
+  fetchOkalaRuns,
+  receivePurchaseToWarehouse,
+  returnOrderItemToWarehouse,
+  reverseInventoryMovement,
+  reversePurchaseReceiptInWarehouse,
+  updateInventoryIssue,
   updateOrderIssue,
   updateOrderOps,
   updatePurchase,
   updateSupplier,
+  uploadInventoryIssueImage,
 } from '../lib/tarazClient';
 import { setAuthSessionToken } from '../lib/wooClient';
 import type {
@@ -684,3 +699,137 @@ test('tarazClient supports Stage 4 procurement endpoints, idempotency, 403 RBAC,
     },
   );
 });
+
+test('tarazClient supports Stage 5 inventory endpoints, read-only okala runs, 403 RBAC, and 409 conflicts', async () => {
+  await withMockFetch(
+    (call) => {
+      if (call.url === '/api/taraz/inventory/purchases/12/reverse') {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'forbidden', error: 'فقط مالک فروشگاه مجاز است.' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url === '/api/taraz/inventory/issues/7' && call.body?.expectedVersion === 1) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'version_conflict', error: 'نسخه رکورد تغییر کرده است.' }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url.startsWith('/api/taraz/okala/runs')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            runs: [
+              {
+                id: 3,
+                status: 'ok',
+                started_at: '2026-12-30T09:00:00Z',
+                finished_at: '2026-12-30T09:01:20Z',
+                next_expected_at: '2026-12-30T12:00:00Z',
+                checked_count: 150,
+                updated_count: 12,
+                stock_changed_count: 4,
+                error_count: 0,
+                summary_text: 'بدون خطا',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          movements: [],
+          issues: [],
+          history: [],
+          items: [],
+          observedAt: '2026-12-30T10:00:00Z',
+          lastOkalaRun: null,
+          movement: { id: 1 },
+          original: { id: 1 },
+          reversal: { id: 2 },
+          issue: { id: 7 },
+          purchaseId: 12,
+          orderId: 5448,
+          createdCount: 2,
+          alreadyReceivedCount: 0,
+          alreadyDispatchedCount: 0,
+          attachmentId: 45,
+          attachmentUrl: 'https://zebilo.ir/wp-content/uploads/test.webp',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+    async (calls) => {
+      await fetchInventoryMovements(mockConnection, { productId: 101, movementType: 'purchase_in' });
+      await createInventoryMovement(
+        mockConnection,
+        {
+          wcProductId: 101,
+          productName: 'اسپرسو',
+          movementType: 'adjustment_in',
+          quantity: 2,
+        },
+        'invm_custom_1',
+      );
+      await reverseInventoryMovement(mockConnection, 1, 'ثبت اشتباه', 1, 'invrev_custom_1');
+      await fetchInventoryMovementHistory(mockConnection, 1);
+      await receivePurchaseToWarehouse(mockConnection, 12, { notes: 'رسید' }, 'invpur_custom_1');
+      await assert.rejects(
+        () => reversePurchaseReceiptInWarehouse(mockConnection, 12, 'لغو فاکتور'),
+        (err: unknown) => {
+          assert.ok(err instanceof TarazApiError);
+          assert.equal(err.status, 403);
+          return true;
+        },
+      );
+      await dispatchOrderFromWarehouse(mockConnection, 5448, { notes: 'خروج' }, 'invord_custom_1');
+      await returnOrderItemToWarehouse(
+        mockConnection,
+        5448,
+        { wcProductId: 101, productName: 'اسپرسو', quantity: 1 },
+        'invret_custom_1',
+      );
+      await fetchInventoryIssues(mockConnection, { status: 'open' });
+      await createInventoryIssue(
+        mockConnection,
+        {
+          wcProductId: 101,
+          productName: 'اسپرسو',
+          issueType: 'damaged',
+          quantity: 1,
+          description: 'آسیب بسته‌بندی',
+        },
+        'invis_custom_1',
+      );
+      await assert.rejects(
+        () => updateInventoryIssue(mockConnection, 7, { expectedVersion: 1, status: 'resolved' }),
+        (err: unknown) => {
+          assert.equal(isVersionConflictError(err), true);
+          return true;
+        },
+      );
+      await fetchInventoryIssueHistory(mockConnection, 7);
+      const up = await uploadInventoryIssueImage(mockConnection, 'data:image/png;base64,iVBORw0KGgo=');
+      assert.equal(up.attachmentId, 45);
+      const recon = await fetchInventoryReconciliation(mockConnection);
+      assert.equal(recon.lastOkalaRun, null);
+      const runs = await fetchOkalaRuns(mockConnection, 5);
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0].stockChangedCount, 4);
+
+      assert.ok(calls[0].url.includes('/inventory/movements?product_id=101'));
+      assert.equal(calls[1].headers['X-Idempotency-Key'], 'invm_custom_1');
+      assert.equal(calls[2].headers['X-Idempotency-Key'], 'invrev_custom_1');
+      assert.equal(calls[4].headers['X-Idempotency-Key'], 'invpur_custom_1');
+      assert.equal(calls[6].headers['X-Idempotency-Key'], 'invord_custom_1');
+      assert.equal(calls[7].headers['X-Idempotency-Key'], 'invret_custom_1');
+      assert.equal(calls[9].headers['X-Idempotency-Key'], 'invis_custom_1');
+      assert.equal(calls[12].url, '/api/taraz/inventory/issues/upload');
+      assert.equal(calls[13].url, '/api/taraz/inventory/reconciliation');
+      assert.equal(calls[14].url, '/api/taraz/okala/runs?limit=5');
+    },
+  );
+});
+

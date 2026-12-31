@@ -18,8 +18,14 @@ import type {
   FinanceExpense,
   FinanceHistoryEntry,
   FinanceMiscIncome,
+  InventoryIssue,
+  InventoryIssueStatus,
+  InventoryIssueType,
+  InventoryMovement,
+  InventoryMovementType,
   MiscIncomeCategory,
   NavTab,
+  OkalaSyncRun,
   Order,
   OrderExtraCosts,
   OrderFulfillmentType,
@@ -49,6 +55,7 @@ import type {
 import { DEMO_PRODUCTS, STORE_OWNER_AVATAR, generateDemoOrders } from './data/demoData';
 import { buildDemoFinanceDataset } from './data/demoFinance';
 import { buildDemoProcurementDataset } from './data/demoProcurement';
+import { buildDemoInventoryDataset } from './data/demoInventory';
 import {
   buildCategoryBreakdown,
   buildCityBreakdown,
@@ -79,6 +86,7 @@ import { ReportsView } from './components/ReportsView';
 import { FinanceWorkspace } from './components/FinanceWorkspace';
 import { ProductsView } from './components/ProductsView';
 import { ProcurementWorkspace } from './components/ProcurementWorkspace';
+import { InventoryWorkspace } from './components/InventoryWorkspace';
 import { SettingsView } from './components/SettingsView';
 import {
   OrderDetailSheet,
@@ -106,11 +114,21 @@ import {
   syncPurchaseLinkedExpense,
 } from './utils/procurement';
 import {
+  buildOrderDispatchMovements,
+  buildPurchaseReceiptMovements,
+  buildPurchaseReversalMovements,
+  buildSingleMovementReversal,
+  directionForMovementType,
+  isPurchaseReceived,
+} from './utils/inventory';
+import {
   applyPurchaseCostsToOrders,
   canUseTarazBackend,
   changePurchaseStatus,
   createFinanceExpense,
   createFinanceMiscIncome,
+  createInventoryIssue,
+  createInventoryMovement,
   createOrderIssue,
   createPurchase,
   createSupplier,
@@ -119,11 +137,17 @@ import {
   deleteFinanceExpense,
   deleteFinanceMiscIncome,
   deleteSupplierPayment,
+  dispatchOrderFromWarehouse,
   fetchFinanceExpenseHistory,
   fetchFinanceExpenses,
   fetchFinanceItemCosts,
   fetchFinanceMiscIncome,
   fetchFinanceMiscIncomeHistory,
+  fetchInventoryIssueHistory,
+  fetchInventoryIssues,
+  fetchInventoryMovementHistory,
+  fetchInventoryMovements,
+  fetchInventoryReconciliation,
   fetchOrderDetail,
   fetchOrderIssues,
   fetchOrderOpsBoard,
@@ -137,15 +161,21 @@ import {
   fetchTasksMeta,
   isTarazApiError,
   isVersionConflictError,
+  receivePurchaseToWarehouse,
   restoreFinanceExpense,
   restoreFinanceMiscIncome,
+  returnOrderItemToWarehouse,
+  reverseInventoryMovement,
+  reversePurchaseReceiptInWarehouse,
   saveOrderCosts,
   updateFinanceExpense,
   updateFinanceMiscIncome,
+  updateInventoryIssue,
   updateOrderIssue,
   updateOrderOps,
   updatePurchase,
   updateSupplier,
+  uploadInventoryIssueImage,
 } from './lib/tarazClient';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
@@ -326,7 +356,7 @@ export default function App() {
   const demoFinanceHistSeqRef = useRef<number>(9000);
 
   // Stage 4: Procurement, Suppliers, Purchase Invoices & Supplier Payments state
-  const [productsViewMode, setProductsViewMode] = useState<'inventory' | 'procurement'>('inventory');
+  const [productsViewMode, setProductsViewMode] = useState<'inventory' | 'procurement' | 'warehouse'>('inventory');
   const initialDemoProcRef = useRef<ReturnType<typeof buildDemoProcurementDataset> | null>(null);
   if (initialDemoProcRef.current === null) {
     initialDemoProcRef.current = buildDemoProcurementDataset();
@@ -352,6 +382,32 @@ export default function App() {
   const demoPurchaseSeqRef = useRef<number>(1100);
   const demoPaymentSeqRef = useRef<number>(3100);
   const demoProcHistSeqRef = useRef<number>(15000);
+
+  // Stage 5: Internal Warehouse Ledger, Waste/Discrepancies & Read-Only Reconciliation state
+  const initialDemoInvRef = useRef<ReturnType<typeof buildDemoInventoryDataset> | null>(null);
+  if (initialDemoInvRef.current === null) {
+    initialDemoInvRef.current = buildDemoInventoryDataset();
+  }
+  const [invMovements, setInvMovements] = useState<InventoryMovement[]>(
+    () => initialDemoInvRef.current!.movements,
+  );
+  const [invIssues, setInvIssues] = useState<InventoryIssue[]>(
+    () => initialDemoInvRef.current!.issues,
+  );
+  const [invMovHistory, setInvMovHistory] = useState<Record<number, FinanceHistoryEntry[]>>(
+    () => initialDemoInvRef.current!.historyByMovement,
+  );
+  const [invIssueHistory, setInvIssueHistory] = useState<Record<number, FinanceHistoryEntry[]>>(
+    () => initialDemoInvRef.current!.historyByIssue,
+  );
+  const [invLastOkalaRun, setInvLastOkalaRun] = useState<OkalaSyncRun | null>(
+    () => initialDemoInvRef.current!.lastOkalaRun,
+  );
+  const [invLoading, setInvLoading] = useState(false);
+  const [invSaving, setInvSaving] = useState(false);
+  const demoInvMovSeqRef = useRef<number>(200);
+  const demoInvIssueSeqRef = useRef<number>(100);
+  const demoInvHistSeqRef = useRef<number>(25000);
 
   const isLiveOpsBackend = canUseTarazBackend(connection);
   const isFinanceOwner = connection.mode !== 'live' || connection.wpUser?.role !== 'manager';
@@ -725,6 +781,7 @@ export default function App() {
     initDemoOpsState(freshOrders);
     initDemoFinanceState(freshOrders);
     initDemoProcurementState();
+    initDemoInventoryState();
     notify('خروج امن انجام شد و نشست شما باطل گردید.', 'success');
   };
 
@@ -790,6 +847,7 @@ export default function App() {
     initDemoOpsState(freshOrders);
     initDemoFinanceState(freshOrders);
     initDemoProcurementState();
+    initDemoInventoryState();
     notify('داده‌های نمونه فروشگاه فعال شد.', 'success');
   };
 
@@ -1700,6 +1758,602 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, productsViewMode, isLiveOpsBackend, connection.siteUrl]);
+
+  // --- Stage 5 Internal Warehouse Handlers ---
+  const initDemoInventoryState = () => {
+    const built = buildDemoInventoryDataset();
+    setInvMovements(built.movements);
+    setInvIssues(built.issues);
+    setInvMovHistory(built.historyByMovement);
+    setInvIssueHistory(built.historyByIssue);
+    setInvLastOkalaRun(built.lastOkalaRun);
+  };
+
+  const loadLiveInventoryState = async (conn: StoreConnection) => {
+    setInvLoading(true);
+    try {
+      const [movs, iss, recon] = await Promise.all([
+        fetchInventoryMovements(conn, { limit: 300 }),
+        fetchInventoryIssues(conn),
+        fetchInventoryReconciliation(conn),
+      ]);
+      setInvMovements(movs);
+      setInvIssues(iss);
+      setInvLastOkalaRun(recon.lastOkalaRun ?? null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در دریافت اطلاعات انبار.', 'error');
+    } finally {
+      setInvLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isLiveOpsBackend) return;
+    if ((activeTab === 'products' && productsViewMode === 'warehouse') || selectedOrderId !== null) {
+      void loadLiveInventoryState(connection);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, productsViewMode, selectedOrderId, isLiveOpsBackend, connection.siteUrl]);
+
+  const opsByOrderId = useMemo(() => {
+    const map: Record<number, OrderOps> = {};
+    for (const item of opsBoardItems) {
+      map[item.order.id] = item.ops;
+    }
+    return map;
+  }, [opsBoardItems]);
+
+  const receivedPurchaseIds = useMemo(() => {
+    const set = new Set<number>();
+    for (const p of procPurchases) {
+      if (isPurchaseReceived(p.id, invMovements)) set.add(p.id);
+    }
+    return set;
+  }, [procPurchases, invMovements]);
+
+  const handleCreateInvMovement = async (payload: {
+    wcProductId: number | null;
+    productName: string;
+    sku: string;
+    movementType: Exclude<InventoryMovementType, 'purchase_reversal'>;
+    quantity: number;
+    movementDate: string;
+    referenceCode: string;
+    notes: string;
+  }): Promise<boolean> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await createInventoryMovement(connection, {
+          ...payload,
+          referenceType: 'manual',
+        });
+        setInvMovements((prev) => [res.movement, ...prev]);
+        notify('گردش انبار داخلی با موفقیت ثبت شد.', 'success');
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      const newId = ++demoInvMovSeqRef.current;
+      const dayKey = (payload.movementDate || nowIso).slice(0, 10);
+      const row: InventoryMovement = {
+        id: newId,
+        wcProductId: payload.wcProductId,
+        productName: payload.productName,
+        sku: payload.sku,
+        movementType: payload.movementType,
+        direction: directionForMovementType(payload.movementType),
+        quantity: payload.quantity,
+        movementDate: payload.movementDate || nowIso,
+        movementDay: dayKey,
+        referenceType: 'manual',
+        referenceId: null,
+        referenceCode: payload.referenceCode || `MAN-${newId}`,
+        reversesMovementId: null,
+        status: 'posted',
+        notes: payload.notes,
+        version: 1,
+        createdBy: currentUserId,
+        createdByName: currentUserName,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setInvMovements((prev) => [row, ...prev]);
+      const hId = ++demoInvHistSeqRef.current;
+      setInvMovHistory((prev) => ({
+        ...prev,
+        [newId]: [
+          {
+            id: hId,
+            eventType: 'inventory_movement_created',
+            severity: 'info',
+            actorId: currentUserId,
+            actorName: currentUserName,
+            entityType: 'inventory_movement',
+            entityId: String(newId),
+            message: `ثبت دستی گردش «${payload.productName}» (${payload.quantity} عدد).`,
+            context: { movementType: payload.movementType },
+            createdAt: nowIso,
+          },
+        ],
+      }));
+      notify('گردش انبار داخلی ثبت شد (بدون تغییر موجودی ووکامرس).', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت گردش انبار.', 'error');
+      return false;
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleReverseInvMovement = async (
+    movement: InventoryMovement,
+    reason: string,
+  ): Promise<boolean> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await reverseInventoryMovement(connection, movement.id, reason, movement.version);
+        setInvMovements((prev) => [
+          res.reversal,
+          ...prev.map((m) => (m.id === res.original.id ? res.original : m)),
+        ]);
+        notify('ردیف اصلاحی/برگشتی ثبت شد و سابقه اصلی حفظ گردید.', 'success');
+        return true;
+      }
+      const nextId = ++demoInvMovSeqRef.current;
+      const { updatedOriginal, reversal } = buildSingleMovementReversal({
+        original: movement,
+        nextId,
+        actorId: currentUserId,
+        actorName: currentUserName,
+        reason,
+      });
+      setInvMovements((prev) => [
+        reversal,
+        ...prev.map((m) => (m.id === updatedOriginal.id ? updatedOriginal : m)),
+      ]);
+      const nowIso = new Date().toISOString();
+      const hId = ++demoInvHistSeqRef.current;
+      setInvMovHistory((prev) => ({
+        ...prev,
+        [movement.id]: [
+          {
+            id: hId,
+            eventType: 'inventory_movement_reversed',
+            severity: 'warning',
+            actorId: currentUserId,
+            actorName: currentUserName,
+            entityType: 'inventory_movement',
+            entityId: String(movement.id),
+            message: `اصلاح/برگشت با ردیف #${nextId} — دلیل: ${reason}`,
+            context: { reversalId: nextId },
+            createdAt: nowIso,
+          },
+          ...(prev[movement.id] ?? []),
+        ],
+      }));
+      notify('ردیف برگشتی ثبت شد و موجودی داخلی اصلاح گردید.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت برگشت گردش.', 'error');
+      return false;
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleReceivePurchaseToWarehouse = async (purchase: PurchaseInvoice): Promise<void> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await receivePurchaseToWarehouse(connection, purchase.id);
+        await loadLiveInventoryState(connection);
+        if (res.createdCount > 0) {
+          notify(`${formatNumber(res.createdCount)} ردیف رسید ورود انبار ثبت شد.`, 'success');
+        } else {
+          notify('اقلام این فاکتور خرید قبلاً رسید شده‌اند.', 'success');
+        }
+        return;
+      }
+      const { created, skippedCount } = buildPurchaseReceiptMovements({
+        purchase,
+        existingMovements: invMovements,
+        nextIdStart: demoInvMovSeqRef.current + 1,
+        actorId: currentUserId,
+        actorName: currentUserName,
+      });
+      if (created.length === 0) {
+        notify(
+          purchase.status !== 'confirmed' && purchase.status !== 'paid'
+            ? 'فقط فاکتورهای تأییدشده یا تسویه‌شده قابل رسید انبار هستند.'
+            : 'رسید ورود این فاکتور قبلاً ثبت شده است.',
+          'error',
+        );
+        return;
+      }
+      demoInvMovSeqRef.current += created.length;
+      setInvMovements((prev) => [...created, ...prev]);
+      notify(
+        `رسید ورود انبار برای ${formatNumber(created.length)} قلم ثبت شد${skippedCount > 0 ? ` (${formatNumber(skippedCount)} تکراری رد شد)` : ''}.`,
+        'success',
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت رسید ورود انبار.', 'error');
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleReversePurchaseReceipt = async (
+    purchase: PurchaseInvoice,
+    reason: string,
+  ): Promise<void> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await reversePurchaseReceiptInWarehouse(connection, purchase.id, reason);
+        await loadLiveInventoryState(connection);
+        notify(`برگشت رسید خرید انجام شد (${formatNumber(res.reversedCount)} ردیف).`, 'success');
+        return;
+      }
+      if (!isFinanceOwner) {
+        notify('برگشت رسید خرید فقط برای مالک فروشگاه مجاز است.', 'error');
+        return;
+      }
+      const { updatedOriginals, reversals } = buildPurchaseReversalMovements({
+        purchaseId: purchase.id,
+        existingMovements: invMovements,
+        nextIdStart: demoInvMovSeqRef.current + 1,
+        actorId: currentUserId,
+        actorName: currentUserName,
+        reason,
+      });
+      if (reversals.length === 0) {
+        notify('رسید فعالی برای برگشت وجود ندارد.', 'error');
+        return;
+      }
+      demoInvMovSeqRef.current += reversals.length;
+      const origById = new Map(updatedOriginals.map((o) => [o.id, o]));
+      setInvMovements((prev) => [
+        ...reversals,
+        ...prev.map((m) => origById.get(m.id) ?? m),
+      ]);
+      notify(`برگشت رسید خرید (${formatNumber(reversals.length)} قلم) ثبت شد.`, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در برگشت رسید خرید.', 'error');
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleDispatchOrderFromWarehouse = async (order: Order): Promise<void> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await dispatchOrderFromWarehouse(connection, order.id);
+        await loadLiveInventoryState(connection);
+        if (res.createdCount > 0) {
+          notify(`خروج انبار برای سفارش #${order.number} (${formatNumber(res.createdCount)} قلم) ثبت شد.`, 'success');
+        } else {
+          notify('اقلام این سفارش قبلاً از انبار داخلی خارج شده‌اند.', 'success');
+        }
+        return;
+      }
+      const opStatus = opsByOrderId[order.id]?.opStatus ?? 'new';
+      const { created, blockedReason } = buildOrderDispatchMovements({
+        order,
+        opStatus,
+        existingMovements: invMovements,
+        products,
+        nextIdStart: demoInvMovSeqRef.current + 1,
+        actorId: currentUserId,
+        actorName: currentUserName,
+      });
+      if (blockedReason) {
+        notify(blockedReason, 'error');
+        return;
+      }
+      if (created.length === 0) {
+        notify('خروج اقلام این سفارش قبلاً ثبت شده است.', 'error');
+        return;
+      }
+      demoInvMovSeqRef.current += created.length;
+      setInvMovements((prev) => [...created, ...prev]);
+      notify(`خروج داخلی ${formatNumber(created.length)} قلم از سفارش #${order.number} ثبت شد.`, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت خروج کالا برای سفارش.', 'error');
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleReturnOrderItemToWarehouse = async (payload: {
+    order: Order;
+    wcProductId: number;
+    productName: string;
+    sku: string;
+    quantity: number;
+    notes: string;
+  }): Promise<boolean> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        const res = await returnOrderItemToWarehouse(connection, payload.order.id, {
+          wcProductId: payload.wcProductId,
+          productName: payload.productName,
+          sku: payload.sku,
+          quantity: payload.quantity,
+          notes: payload.notes,
+        });
+        setInvMovements((prev) => [res.movement, ...prev]);
+        notify('برگشت کالا به انبار داخلی ثبت شد.', 'success');
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      const newId = ++demoInvMovSeqRef.current;
+      const row: InventoryMovement = {
+        id: newId,
+        wcProductId: payload.wcProductId,
+        productName: payload.productName,
+        sku: payload.sku,
+        movementType: 'return_in',
+        direction: 'in',
+        quantity: payload.quantity,
+        movementDate: nowIso,
+        movementDay: nowIso.slice(0, 10),
+        referenceType: 'order',
+        referenceId: payload.order.id,
+        referenceCode: `#${payload.order.number}`,
+        reversesMovementId: null,
+        status: 'posted',
+        notes: payload.notes,
+        version: 1,
+        createdBy: currentUserId,
+        createdByName: currentUserName,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setInvMovements((prev) => [row, ...prev]);
+      notify('برگشت کالا به انبار داخلی ثبت شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت برگشت کالا.', 'error');
+      return false;
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleUploadInventoryIssueImage = async (
+    dataUrl: string,
+  ): Promise<{ attachmentId: number | null; attachmentUrl: string } | null> => {
+    if (isLiveOpsBackend) {
+      try {
+        const res = await uploadInventoryIssueImage(connection, dataUrl);
+        return { attachmentId: res.attachmentId, attachmentUrl: res.attachmentUrl };
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'خطا در آپلود تصویر.', 'error');
+        return null;
+      }
+    }
+    return { attachmentId: null, attachmentUrl: dataUrl };
+  };
+
+  const handleCreateInvIssue = async (payload: {
+    wcProductId: number | null;
+    productName: string;
+    sku: string;
+    issueType: InventoryIssueType;
+    quantity: number;
+    description: string;
+    attachmentId: number | null;
+    attachmentUrl: string;
+    adjustmentMovementType: 'waste_out' | 'adjustment_out' | 'adjustment_in' | '';
+  }): Promise<boolean> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        await createInventoryIssue(connection, payload);
+        await loadLiveInventoryState(connection);
+        notify('گزارش ضایعات/مغایرت انبار ثبت شد.', 'success');
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      const issueId = ++demoInvIssueSeqRef.current;
+      let linkedMovId: number | null = null;
+      if (payload.adjustmentMovementType) {
+        linkedMovId = ++demoInvMovSeqRef.current;
+        const movRow: InventoryMovement = {
+          id: linkedMovId,
+          wcProductId: payload.wcProductId,
+          productName: payload.productName,
+          sku: payload.sku,
+          movementType: payload.adjustmentMovementType,
+          direction: directionForMovementType(payload.adjustmentMovementType),
+          quantity: payload.quantity,
+          movementDate: nowIso,
+          movementDay: nowIso.slice(0, 10),
+          referenceType: 'issue',
+          referenceId: issueId,
+          referenceCode: `ISS-${issueId}`,
+          reversesMovementId: null,
+          status: 'posted',
+          notes: `گردش مستقل بابت گزارش #${issueId}: ${payload.description}`,
+          version: 1,
+          createdBy: currentUserId,
+          createdByName: currentUserName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        setInvMovements((prev) => [movRow, ...prev]);
+      }
+      const issueRow: InventoryIssue = {
+        id: issueId,
+        wcProductId: payload.wcProductId,
+        productName: payload.productName,
+        sku: payload.sku,
+        issueType: payload.issueType,
+        quantity: payload.quantity,
+        description: payload.description,
+        attachmentId: payload.attachmentId,
+        attachmentUrl: payload.attachmentUrl,
+        status: 'open',
+        resolutionNote: '',
+        linkedMovementId: linkedMovId,
+        reportedAt: nowIso,
+        resolvedBy: null,
+        resolvedByName: null,
+        resolvedAt: null,
+        version: 1,
+        createdBy: currentUserId,
+        createdByName: currentUserName,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setInvIssues((prev) => [issueRow, ...prev]);
+      const hId = ++demoInvHistSeqRef.current;
+      setInvIssueHistory((prev) => ({
+        ...prev,
+        [issueId]: [
+          {
+            id: hId,
+            eventType: 'inventory_issue_created',
+            severity: 'warning',
+            actorId: currentUserId,
+            actorName: currentUserName,
+            entityType: 'inventory_issue',
+            entityId: String(issueId),
+            message: `گزارش ضایعات/مغایرت «${payload.productName}» ثبت شد.`,
+            context: { issueType: payload.issueType, quantity: payload.quantity, linkedMovementId: linkedMovId },
+            createdAt: nowIso,
+          },
+        ],
+      }));
+      notify('گزارش ضایعات/مغایرت انبار ثبت شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت گزارش انبار.', 'error');
+      return false;
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleUpdateInvIssue = async (
+    issue: InventoryIssue,
+    patch: {
+      status: InventoryIssueStatus;
+      resolutionNote: string;
+      adjustmentMovementType: 'waste_out' | 'adjustment_out' | 'adjustment_in' | '';
+    },
+  ): Promise<boolean> => {
+    setInvSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        await updateInventoryIssue(connection, issue.id, {
+          expectedVersion: issue.version,
+          status: patch.status,
+          resolutionNote: patch.resolutionNote,
+          adjustmentMovementType: patch.adjustmentMovementType,
+        });
+        await loadLiveInventoryState(connection);
+        notify('وضعیت گزارش انبار به‌روزرسانی شد.', 'success');
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      let linkedMovId = issue.linkedMovementId;
+      if (!linkedMovId && patch.adjustmentMovementType) {
+        linkedMovId = ++demoInvMovSeqRef.current;
+        const movRow: InventoryMovement = {
+          id: linkedMovId,
+          wcProductId: issue.wcProductId,
+          productName: issue.productName,
+          sku: issue.sku,
+          movementType: patch.adjustmentMovementType,
+          direction: directionForMovementType(patch.adjustmentMovementType),
+          quantity: issue.quantity,
+          movementDate: nowIso,
+          movementDay: nowIso.slice(0, 10),
+          referenceType: 'issue',
+          referenceId: issue.id,
+          referenceCode: `ISS-${issue.id}`,
+          reversesMovementId: null,
+          status: 'posted',
+          notes: `اصلاح متصل به گزارش #${issue.id}: ${patch.resolutionNote || issue.description}`,
+          version: 1,
+          createdBy: currentUserId,
+          createdByName: currentUserName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        setInvMovements((prev) => [movRow, ...prev]);
+      }
+      const isClosed = patch.status === 'resolved' || patch.status === 'dismissed';
+      const updated: InventoryIssue = {
+        ...issue,
+        status: patch.status,
+        resolutionNote: patch.resolutionNote,
+        linkedMovementId: linkedMovId,
+        resolvedBy: isClosed ? currentUserId : null,
+        resolvedByName: isClosed ? currentUserName : null,
+        resolvedAt: isClosed ? nowIso : null,
+        version: issue.version + 1,
+        updatedAt: nowIso,
+      };
+      setInvIssues((prev) => prev.map((it) => (it.id === issue.id ? updated : it)));
+      const hId = ++demoInvHistSeqRef.current;
+      setInvIssueHistory((prev) => ({
+        ...prev,
+        [issue.id]: [
+          {
+            id: hId,
+            eventType: 'inventory_issue_updated',
+            severity: 'info',
+            actorId: currentUserId,
+            actorName: currentUserName,
+            entityType: 'inventory_issue',
+            entityId: String(issue.id),
+            message: `وضعیت گزارش به «${patch.status}» تغییر کرد.`,
+            context: { status: patch.status },
+            createdAt: nowIso,
+          },
+          ...(prev[issue.id] ?? []),
+        ],
+      }));
+      notify('وضعیت گزارش انبار به‌روزرسانی شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در به‌روزرسانی گزارش انبار.', 'error');
+      return false;
+    } finally {
+      setInvSaving(false);
+    }
+  };
+
+  const handleLoadMovementHistory = async (movementId: number): Promise<FinanceHistoryEntry[]> => {
+    if (isLiveOpsBackend) {
+      try {
+        return await fetchInventoryMovementHistory(connection, movementId);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'خطا در دریافت تاریخچه گردش.', 'error');
+        return [];
+      }
+    }
+    return invMovHistory[movementId] ?? [];
+  };
+
+  const handleLoadIssueHistory = async (issueId: number): Promise<FinanceHistoryEntry[]> => {
+    if (isLiveOpsBackend) {
+      try {
+        return await fetchInventoryIssueHistory(connection, issueId);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'خطا در دریافت تاریخچه گزارش.', 'error');
+        return [];
+      }
+    }
+    return invIssueHistory[issueId] ?? [];
+  };
 
   const handleSaveSupplier = async (payload: {
     id?: number;
@@ -2859,18 +3513,18 @@ export default function App() {
 
           {activeTab === 'products' && (
             <div className="space-y-5">
-              {/* Top Mode Switcher (keeps mobile bottom nav strictly at 6 tabs) */}
+              {/* Top 3-way Mode Switcher (keeps mobile bottom nav strictly at 6 tabs) */}
               <div
-                className="inline-flex p-1 rounded-2xl bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80"
+                className="inline-flex max-w-full overflow-x-auto p-1 rounded-2xl bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80"
                 role="tablist"
-                aria-label="حالت بخش محصولات و خرید"
+                aria-label="حالت بخش محصولات، خرید و انبار"
               >
                 <button
                   type="button"
                   role="tab"
                   aria-selected={productsViewMode === 'inventory'}
                   onClick={() => setProductsViewMode('inventory')}
-                  className={`h-9 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`h-9 px-3.5 sm:px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     productsViewMode === 'inventory'
                       ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2883,7 +3537,7 @@ export default function App() {
                   role="tab"
                   aria-selected={productsViewMode === 'procurement'}
                   onClick={() => setProductsViewMode('procurement')}
-                  className={`h-9 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`h-9 px-3.5 sm:px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     productsViewMode === 'procurement'
                       ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2891,9 +3545,22 @@ export default function App() {
                 >
                   خرید و تأمین کالا
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={productsViewMode === 'warehouse'}
+                  onClick={() => setProductsViewMode('warehouse')}
+                  className={`h-9 px-3.5 sm:px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    productsViewMode === 'warehouse'
+                      ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  مدیریت انبار
+                </button>
               </div>
 
-              {productsViewMode === 'inventory' ? (
+              {productsViewMode === 'inventory' && (
                 <ProductsView
                   products={products}
                   currency={currency}
@@ -2904,7 +3571,8 @@ export default function App() {
                   savingId={savingProductId}
                   onUpdateProduct={handleUpdateProduct}
                 />
-              ) : (
+              )}
+              {productsViewMode === 'procurement' && (
                 <ProcurementWorkspace
                   suppliers={procSuppliers}
                   purchases={procPurchases}
@@ -2925,6 +3593,39 @@ export default function App() {
                   onCreatePayment={handleCreateSupplierPayment}
                   onDeletePayment={handleDeleteSupplierPayment}
                   onApplyCostsToOrders={handleApplyPurchaseCostsToOrders}
+                  receivedPurchaseIds={receivedPurchaseIds}
+                  onReceivePurchaseToWarehouse={handleReceivePurchaseToWarehouse}
+                  onNotify={notify}
+                />
+              )}
+              {productsViewMode === 'warehouse' && (
+                <InventoryWorkspace
+                  movements={invMovements}
+                  issues={invIssues}
+                  products={products}
+                  purchases={procPurchases}
+                  orders={orders}
+                  orderOpsById={opsByOrderId}
+                  lastOkalaRun={invLastOkalaRun}
+                  isLiveMode={isLiveOpsBackend}
+                  isOwner={isFinanceOwner}
+                  loading={invLoading}
+                  saving={invSaving}
+                  onRefresh={() => {
+                    if (isLiveOpsBackend) void loadLiveInventoryState(connection);
+                    else notify('داده‌های انبار در حالت آزمایشی به‌روز هستند.', 'success');
+                  }}
+                  onCreateMovement={handleCreateInvMovement}
+                  onReverseMovement={handleReverseInvMovement}
+                  onReceivePurchase={handleReceivePurchaseToWarehouse}
+                  onReversePurchaseReceipt={handleReversePurchaseReceipt}
+                  onDispatchOrder={handleDispatchOrderFromWarehouse}
+                  onReturnOrderItem={handleReturnOrderItemToWarehouse}
+                  onCreateIssue={handleCreateInvIssue}
+                  onUpdateIssue={handleUpdateInvIssue}
+                  onUploadIssueImage={handleUploadInventoryIssueImage}
+                  onLoadMovementHistory={handleLoadMovementHistory}
+                  onLoadIssueHistory={handleLoadIssueHistory}
                   onNotify={notify}
                 />
               )}
@@ -3027,6 +3728,10 @@ export default function App() {
           setSelectedOrderId(null);
           setActiveTab('reports');
         }}
+        warehouseMovements={invMovements}
+        savingWarehouse={invSaving}
+        onDispatchOrderFromWarehouse={handleDispatchOrderFromWarehouse}
+        onReturnOrderItemToWarehouse={handleReturnOrderItemToWarehouse}
         onNotify={notify}
       />
 
