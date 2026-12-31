@@ -11,7 +11,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! defined( 'TARAZ_DB_VERSION' ) ) {
-	define( 'TARAZ_DB_VERSION', '1.4.0' );
+	define( 'TARAZ_DB_VERSION', '1.5.0' );
 }
 
 /**
@@ -104,8 +104,12 @@ function taraz_db_migrate() {
 	$t_order_ops    = taraz_table( 'order_ops' );
 	$t_order_issues = taraz_table( 'order_issues' );
 	$t_item_costs   = taraz_table( 'order_item_costs' );
-	$t_goals        = taraz_table( 'goals' );
-	$t_sync_runs    = taraz_table( 'sync_runs' );
+	$t_goals          = taraz_table( 'goals' );
+	$t_sync_runs      = taraz_table( 'sync_runs' );
+	$t_suppliers      = taraz_table( 'suppliers' );
+	$t_purchases      = taraz_table( 'purchases' );
+	$t_purchase_items = taraz_table( 'purchase_items' );
+	$t_sup_payments   = taraz_table( 'supplier_payments' );
 
 	$previous_version = (string) get_option( 'taraz_db_version', '0.0.0' );
 
@@ -365,6 +369,102 @@ CREATE TABLE {$t_sync_runs} (
 	KEY status (status),
 	KEY started_at (started_at)
 ) {$charset_collate};
+
+CREATE TABLE {$t_suppliers} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	name varchar(200) NOT NULL,
+	contact_name varchar(150) DEFAULT NULL,
+	phone varchar(64) DEFAULT NULL,
+	address text DEFAULT NULL,
+	notes text DEFAULT NULL,
+	is_active tinyint(1) NOT NULL DEFAULT 1,
+	version int(10) unsigned NOT NULL DEFAULT 1,
+	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	updated_by bigint(20) unsigned DEFAULT NULL,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	KEY name (name(100)),
+	KEY is_active (is_active)
+) {$charset_collate};
+
+CREATE TABLE {$t_purchases} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	supplier_id bigint(20) unsigned NOT NULL,
+	invoice_number varchar(100) NOT NULL DEFAULT '',
+	purchase_date date NOT NULL,
+	status varchar(24) NOT NULL DEFAULT 'draft',
+	subtotal decimal(18,2) NOT NULL DEFAULT 0.00,
+	discount_total decimal(18,2) NOT NULL DEFAULT 0.00,
+	shipping_cost decimal(18,2) NOT NULL DEFAULT 0.00,
+	other_costs decimal(18,2) NOT NULL DEFAULT 0.00,
+	grand_total decimal(18,2) NOT NULL DEFAULT 0.00,
+	paid_amount decimal(18,2) NOT NULL DEFAULT 0.00,
+	balance_due decimal(18,2) NOT NULL DEFAULT 0.00,
+	currency char(3) NOT NULL DEFAULT 'IRT',
+	notes text DEFAULT NULL,
+	linked_expense_id bigint(20) unsigned DEFAULT NULL,
+	revision_of_id bigint(20) unsigned DEFAULT NULL,
+	deleted_at datetime DEFAULT NULL,
+	version int(10) unsigned NOT NULL DEFAULT 1,
+	idempotency_key varchar(100) DEFAULT NULL,
+	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	updated_by bigint(20) unsigned DEFAULT NULL,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	UNIQUE KEY idempotency_key (idempotency_key),
+	KEY supplier_id (supplier_id),
+	KEY purchase_date (purchase_date),
+	KEY status (status),
+	KEY invoice_number (invoice_number),
+	KEY linked_expense_id (linked_expense_id),
+	KEY deleted_at (deleted_at)
+) {$charset_collate};
+
+CREATE TABLE {$t_purchase_items} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	purchase_id bigint(20) unsigned NOT NULL,
+	wc_product_id bigint(20) unsigned DEFAULT NULL,
+	product_name varchar(255) NOT NULL,
+	sku varchar(100) DEFAULT NULL,
+	quantity decimal(12,3) NOT NULL DEFAULT 1.000,
+	unit_price decimal(18,2) NOT NULL DEFAULT 0.00,
+	discount_amount decimal(18,2) NOT NULL DEFAULT 0.00,
+	line_total decimal(18,2) NOT NULL DEFAULT 0.00,
+	allocated_shipping decimal(18,2) NOT NULL DEFAULT 0.00,
+	allocated_other_costs decimal(18,2) NOT NULL DEFAULT 0.00,
+	landed_unit_cost decimal(18,2) NOT NULL DEFAULT 0.00,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	KEY purchase_id (purchase_id),
+	KEY wc_product_id (wc_product_id)
+) {$charset_collate};
+
+CREATE TABLE {$t_sup_payments} (
+	id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+	purchase_id bigint(20) unsigned NOT NULL,
+	supplier_id bigint(20) unsigned NOT NULL,
+	amount decimal(18,2) NOT NULL DEFAULT 0.00,
+	payment_date date NOT NULL,
+	payment_method varchar(32) NOT NULL DEFAULT 'bank_transfer',
+	reference_code varchar(100) DEFAULT NULL,
+	notes text DEFAULT NULL,
+	deleted_at datetime DEFAULT NULL,
+	version int(10) unsigned NOT NULL DEFAULT 1,
+	idempotency_key varchar(100) DEFAULT NULL,
+	created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+	updated_by bigint(20) unsigned DEFAULT NULL,
+	created_at datetime NOT NULL,
+	updated_at datetime NOT NULL,
+	PRIMARY KEY  (id),
+	UNIQUE KEY idempotency_key (idempotency_key),
+	KEY purchase_id (purchase_id),
+	KEY supplier_id (supplier_id),
+	KEY payment_date (payment_date),
+	KEY deleted_at (deleted_at)
+) {$charset_collate};
 ";
 
 	dbDelta( $sql );
@@ -448,6 +548,13 @@ CREATE TABLE {$t_sync_runs} (
 		$err = taraz_db_ensure_index( $fin_table, 'deleted_at', '`deleted_at`' );
 		if ( $err !== '' ) {
 			$errors[] = $err;
+		}
+	}
+
+	// Stage 4 verification of additive procurement tables (1.4.0 -> 1.5.0).
+	foreach ( array( $t_suppliers, $t_purchases, $t_purchase_items, $t_sup_payments ) as $proc_table ) {
+		if ( ! taraz_db_table_exists( $proc_table ) ) {
+			$errors[] = "Table missing after dbDelta: {$proc_table}";
 		}
 	}
 
@@ -549,6 +656,10 @@ function taraz_db_get_table_engines() {
 		'order_item_costs',
 		'goals',
 		'sync_runs',
+		'suppliers',
+		'purchases',
+		'purchase_items',
+		'supplier_payments',
 	);
 	$table_map = array();
 	foreach ( $suffixes as $suffix ) {
@@ -1162,6 +1273,10 @@ function taraz_export_backup_data() {
 		'order_item_costs',
 		'goals',
 		'sync_runs',
+		'suppliers',
+		'purchases',
+		'purchase_items',
+		'supplier_payments',
 		'audit_logs',
 	);
 

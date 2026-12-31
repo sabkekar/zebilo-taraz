@@ -20,9 +20,16 @@ import type {
   OrderOpsHistory,
   OrderStatus,
   PaginationMeta,
+  ProductPurchaseHistoryEntry,
+  PurchaseInvoice,
+  PurchaseItemInput,
+  PurchaseStatus,
   StorageEngineMode,
   StoreConnection,
   StoreCurrencyCode,
+  Supplier,
+  SupplierPayment,
+  SupplierPaymentMethod,
   TaskCategory,
   TaskCounts,
   TaskHistoryEntry,
@@ -865,4 +872,258 @@ export async function saveOrderCosts(
   });
 }
 
+// --- Stage 4: Procurement, Suppliers, Purchase Invoices & Payments API Client ---
 
+export interface SupplierUpsertPayload {
+  expectedVersion?: number;
+  name: string;
+  contactName?: string;
+  phone?: string;
+  address?: string;
+  notes?: string;
+  isActive?: boolean;
+}
+
+export interface PurchasesQuery {
+  supplierId?: number;
+  status?: PurchaseStatus | 'all';
+  dateFrom?: string;
+  dateTo?: string;
+  search?: string;
+}
+
+export interface PurchaseCreatePayload {
+  supplierId: number;
+  invoiceNumber?: string;
+  purchaseDate: string;
+  status?: 'draft' | 'confirmed' | 'paid';
+  discountTotal?: number;
+  shippingCost?: number;
+  otherCosts?: number;
+  paidAmount?: number;
+  paymentMethod?: SupplierPaymentMethod;
+  paymentReference?: string;
+  notes?: string;
+  items: PurchaseItemInput[];
+}
+
+export interface PurchaseUpdatePayload {
+  expectedVersion?: number;
+  supplierId?: number;
+  invoiceNumber?: string;
+  purchaseDate?: string;
+  discountTotal?: number;
+  shippingCost?: number;
+  otherCosts?: number;
+  notes?: string;
+  items: PurchaseItemInput[];
+}
+
+export interface SupplierPaymentCreatePayload {
+  amount: number;
+  paymentDate: string;
+  paymentMethod: SupplierPaymentMethod;
+  referenceCode?: string;
+  notes?: string;
+}
+
+export async function fetchSuppliers(
+  connection: StoreConnection,
+  search?: string,
+): Promise<Supplier[]> {
+  const qs = buildQueryString({ search: search?.trim() || undefined });
+  const res = await tarazApiRequest<{ ok: boolean; suppliers: Supplier[] }>(
+    connection,
+    `/procurement/suppliers${qs}`,
+  );
+  return Array.isArray(res.suppliers) ? res.suppliers : [];
+}
+
+export async function createSupplier(
+  connection: StoreConnection,
+  payload: Omit<SupplierUpsertPayload, 'expectedVersion'>,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; supplier: Supplier }> {
+  const idem = idempotencyKey || generateClientRequestId('sup');
+  return tarazApiRequest(connection, '/procurement/suppliers', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function updateSupplier(
+  connection: StoreConnection,
+  supplierId: number,
+  payload: Partial<SupplierUpsertPayload>,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; supplier: Supplier }> {
+  const safeId = assertPositiveId(supplierId, 'تأمین‌کننده');
+  const idem = idempotencyKey || generateClientRequestId('supu');
+  return tarazApiRequest(connection, `/procurement/suppliers/${safeId}`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function fetchSupplierHistory(
+  connection: StoreConnection,
+  supplierId: number,
+): Promise<FinanceHistoryEntry[]> {
+  const safeId = assertPositiveId(supplierId, 'تأمین‌کننده');
+  const res = await tarazApiRequest<{ ok: boolean; history: FinanceHistoryEntry[] }>(
+    connection,
+    `/procurement/suppliers/${safeId}/history`,
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function fetchPurchases(
+  connection: StoreConnection,
+  query: PurchasesQuery = {},
+): Promise<PurchaseInvoice[]> {
+  const qs = buildQueryString({
+    supplier_id: query.supplierId,
+    status: query.status && query.status !== 'all' ? query.status : undefined,
+    date_from: query.dateFrom,
+    date_to: query.dateTo,
+    search: query.search?.trim() || undefined,
+  });
+  const res = await tarazApiRequest<{ ok: boolean; purchases: PurchaseInvoice[] }>(
+    connection,
+    `/procurement/purchases${qs}`,
+  );
+  return Array.isArray(res.purchases) ? res.purchases : [];
+}
+
+export async function fetchPurchase(
+  connection: StoreConnection,
+  purchaseId: number,
+): Promise<PurchaseInvoice> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const res = await tarazApiRequest<{ ok: boolean; purchase: PurchaseInvoice }>(
+    connection,
+    `/procurement/purchases/${safeId}`,
+  );
+  return res.purchase;
+}
+
+export async function createPurchase(
+  connection: StoreConnection,
+  payload: PurchaseCreatePayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; purchase: PurchaseInvoice }> {
+  const idem = idempotencyKey || generateClientRequestId('pur');
+  return tarazApiRequest(connection, '/procurement/purchases', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function updatePurchase(
+  connection: StoreConnection,
+  purchaseId: number,
+  payload: PurchaseUpdatePayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; purchase: PurchaseInvoice }> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const idem = idempotencyKey || generateClientRequestId('puru');
+  return tarazApiRequest(connection, `/procurement/purchases/${safeId}`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function changePurchaseStatus(
+  connection: StoreConnection,
+  purchaseId: number,
+  status: PurchaseStatus,
+  expectedVersion?: number,
+): Promise<{ ok: boolean; purchase: PurchaseInvoice }> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const idem = generateClientRequestId('purs');
+  return tarazApiRequest(connection, `/procurement/purchases/${safeId}/status`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { status, ...(expectedVersion ? { expectedVersion } : {}), clientRequestId: idem },
+  });
+}
+
+export async function fetchPurchaseHistory(
+  connection: StoreConnection,
+  purchaseId: number,
+): Promise<FinanceHistoryEntry[]> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const res = await tarazApiRequest<{ ok: boolean; history: FinanceHistoryEntry[] }>(
+    connection,
+    `/procurement/purchases/${safeId}/history`,
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function fetchSupplierPayments(
+  connection: StoreConnection,
+  filter: { supplierId?: number; purchaseId?: number } = {},
+): Promise<SupplierPayment[]> {
+  const qs = buildQueryString({
+    supplier_id: filter.supplierId,
+    purchase_id: filter.purchaseId,
+  });
+  const res = await tarazApiRequest<{ ok: boolean; payments: SupplierPayment[] }>(
+    connection,
+    `/procurement/payments${qs}`,
+  );
+  return Array.isArray(res.payments) ? res.payments : [];
+}
+
+export async function createSupplierPayment(
+  connection: StoreConnection,
+  purchaseId: number,
+  payload: SupplierPaymentCreatePayload,
+  idempotencyKey?: string,
+): Promise<{ ok: boolean; payment: SupplierPayment; purchase: PurchaseInvoice }> {
+  const safeId = assertPositiveId(purchaseId, 'فاکتور خرید');
+  const idem = idempotencyKey || generateClientRequestId('spay');
+  return tarazApiRequest(connection, `/procurement/purchases/${safeId}/payments`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { ...payload, clientRequestId: idem },
+  });
+}
+
+export async function deleteSupplierPayment(
+  connection: StoreConnection,
+  paymentId: number,
+): Promise<{ ok: boolean; paymentId: number; purchaseId: number }> {
+  const safeId = assertPositiveId(paymentId, 'پرداخت');
+  const idem = generateClientRequestId('spayd');
+  return tarazApiRequest(connection, `/procurement/payments/${safeId}/delete`, {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { clientRequestId: idem },
+  });
+}
+
+export async function fetchProductCostHistory(
+  connection: StoreConnection,
+): Promise<ProductPurchaseHistoryEntry[]> {
+  const res = await tarazApiRequest<{ ok: boolean; history: ProductPurchaseHistoryEntry[] }>(
+    connection,
+    '/procurement/product-cost-history',
+  );
+  return Array.isArray(res.history) ? res.history : [];
+}
+
+export async function applyPurchaseCostsToOrders(
+  connection: StoreConnection,
+): Promise<{ ok: boolean; updatedCount: number }> {
+  const idem = generateClientRequestId('papply');
+  return tarazApiRequest(connection, '/procurement/apply-costs-to-orders', {
+    method: 'POST',
+    idempotencyKey: idem,
+    body: { clientRequestId: idem },
+  });
+}

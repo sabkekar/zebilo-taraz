@@ -2,10 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TarazApiError,
+  applyPurchaseCostsToOrders,
+  changePurchaseStatus,
   createFinanceExpense,
   createFinanceMiscIncome,
   createOrderIssue,
+  createPurchase,
+  createSupplier,
+  createSupplierPayment,
   deleteFinanceExpense,
+  deleteSupplierPayment,
   fetchFinanceExpenseHistory,
   fetchFinanceExpenses,
   fetchFinanceItemCosts,
@@ -16,6 +22,13 @@ import {
   fetchOrderIssues,
   fetchOrderOpsBoard,
   fetchOrderOpsHistory,
+  fetchProductCostHistory,
+  fetchPurchase,
+  fetchPurchaseHistory,
+  fetchPurchases,
+  fetchSupplierHistory,
+  fetchSupplierPayments,
+  fetchSuppliers,
   fetchTasksList,
   isIdempotencyConflictError,
   isRequestInProgressError,
@@ -25,6 +38,8 @@ import {
   updateFinanceExpense,
   updateOrderIssue,
   updateOrderOps,
+  updatePurchase,
+  updateSupplier,
 } from '../lib/tarazClient';
 import { setAuthSessionToken } from '../lib/wooClient';
 import type {
@@ -582,4 +597,90 @@ test('tarazClient supports Stage 3 finance endpoints, idempotency, 403 RBAC, and
   );
 });
 
+test('tarazClient supports Stage 4 procurement endpoints, idempotency, 403 RBAC, and 409 conflicts', async () => {
+  await withMockFetch(
+    (call) => {
+      if (call.url === '/api/taraz/procurement/purchases/12/status' && call.body?.status === 'cancelled') {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'forbidden', error: 'لغو فاکتور فقط برای مالک مجاز است.' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (call.url === '/api/taraz/procurement/purchases/12' && call.method === 'POST' && call.body?.expectedVersion === 1) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'version_conflict', error: 'نسخه فاکتور تغییر کرده است.' }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          suppliers: [],
+          purchases: [],
+          payments: [],
+          history: [],
+          updatedCount: 3,
+          supplier: { id: 1 },
+          purchase: { id: 12 },
+          payment: { id: 7 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+    async (calls) => {
+      await fetchSuppliers(mockConnection, 'سپهر');
+      await createSupplier(mockConnection, { name: 'تأمین‌کننده ۱' }, 'sup_custom_key_1');
+      await updateSupplier(mockConnection, 1, { expectedVersion: 1, phone: '021' });
+      await fetchSupplierHistory(mockConnection, 1);
+      await fetchPurchases(mockConnection, { supplierId: 1, status: 'confirmed' });
+      await fetchPurchase(mockConnection, 12);
+      await createPurchase(
+        mockConnection,
+        {
+          supplierId: 1,
+          purchaseDate: '2026-05-10',
+          items: [{ wcProductId: 101, productName: 'اسپرسو', quantity: 2, unitPrice: 5000000 }],
+        },
+        'pur_custom_key_1',
+      );
+      await assert.rejects(
+        () =>
+          updatePurchase(mockConnection, 12, {
+            expectedVersion: 1,
+            items: [{ productName: 'اسپرسو', quantity: 2, unitPrice: 5000000 }],
+          }),
+        (err: unknown) => {
+          assert.equal(isVersionConflictError(err), true);
+          return true;
+        },
+      );
+      await assert.rejects(
+        () => changePurchaseStatus(mockConnection, 12, 'cancelled', 2),
+        (err: unknown) => {
+          assert.ok(err instanceof TarazApiError);
+          assert.equal(err.status, 403);
+          return true;
+        },
+      );
+      await fetchPurchaseHistory(mockConnection, 12);
+      await fetchSupplierPayments(mockConnection, { purchaseId: 12 });
+      await createSupplierPayment(
+        mockConnection,
+        12,
+        { amount: 2000000, paymentDate: '2026-05-10', paymentMethod: 'card_to_card' },
+        'spay_custom_key_1',
+      );
+      await deleteSupplierPayment(mockConnection, 7);
+      await fetchProductCostHistory(mockConnection);
+      const syncRes = await applyPurchaseCostsToOrders(mockConnection);
 
+      assert.equal(syncRes.updatedCount, 3);
+      assert.ok(calls[0].url.includes('/procurement/suppliers?search='));
+      assert.equal(calls[1].headers['X-Idempotency-Key'], 'sup_custom_key_1');
+      assert.equal(calls[6].headers['X-Idempotency-Key'], 'pur_custom_key_1');
+      assert.equal(calls[11].headers['X-Idempotency-Key'], 'spay_custom_key_1');
+      assert.equal(calls[12].url, '/api/taraz/procurement/payments/7/delete');
+      assert.equal(calls[14].url, '/api/taraz/procurement/apply-costs-to-orders');
+    },
+  );
+});

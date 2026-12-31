@@ -556,5 +556,159 @@ export interface ProductProfitStat {
   grossProfit: number | null;
   marginPct: number | null;
 }
+// --- Stage 4: Procurement, Suppliers, Purchase Invoices & Supplier Payments ---
 
+export type PurchaseStatus = 'draft' | 'confirmed' | 'paid' | 'cancelled';
 
+export type SupplierPaymentMethod =
+  | 'card_to_card'
+  | 'bank_transfer'
+  | 'cash'
+  | 'check'
+  | 'pos'
+  | 'other';
+
+export interface Supplier {
+  id: number;
+  name: string;
+  contactName: string;
+  phone: string;
+  address: string;
+  notes: string;
+  isActive: boolean;
+  version: number;
+  invoiceCount: number;
+  totalPurchased: number;
+  totalPaid: number;
+  totalBalanceDue: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PurchaseItemInput {
+  wcProductId?: number | null;
+  productName: string;
+  sku?: string;
+  quantity: number;
+  unitPrice: number;
+  discountAmount?: number;
+}
+
+export interface PurchaseItem {
+  id: number;
+  purchaseId: number;
+  wcProductId: number | null;
+  productName: string;
+  sku: string;
+  quantity: number;
+  unitPrice: number;
+  discountAmount: number;
+  lineTotal: number;
+  allocatedShipping: number;
+  allocatedOtherCosts: number;
+  landedUnitCost: number;
+}
+
+export interface PurchaseInvoice {
+  id: number;
+  supplierId: number;
+  supplierName: string;
+  invoiceNumber: string;
+  purchaseDate: string; // YYYY-MM-DD
+  status: PurchaseStatus;
+  subtotal: number;
+  discountTotal: number;
+  shippingCost: number;
+  otherCosts: number;
+  grandTotal: number;
+  paidAmount: number;
+  balanceDue: number;
+  currency: StoreCurrencyCode;
+  notes: string;
+  linkedExpenseId: number | null;
+  deletedAt: string | null;
+  version: number;
+  createdBy: number;
+  createdByName: string;
+  items: PurchaseItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupplierPayment {
+  id: number;
+  purchaseId: number;
+  supplierId: number;
+  supplierName: string;
+  invoiceNumber: string;
+  amount: number;
+  paymentDate: string; // YYYY-MM-DD
+  paymentMethod: SupplierPaymentMethod;
+  referenceCode: string;
+  notes: string;
+  deletedAt: string | null;
+  version: number;
+  createdBy: number;
+  createdByName: string;
+  createdAt: string;
+}
+
+export interface ProductPurchaseHistoryEntry {
+  purchaseId: number;
+  invoiceNumber: string;
+  purchaseDate: string;
+  supplierId: number;
+  supplierName: string;
+  wcProductId: number | null;
+  productName: string;
+  sku: string;
+  quantity: number;
+  unitPrice: number;
+  landedUnitCost: number;
+}
+
+export interface SupplierDebtSummary {
+  supplierId: number;
+  supplierName: string;
+  invoiceCount: number;
+  unpaidInvoiceCount: number;
+  totalPurchased: number;
+  totalPaid: number;
+  totalBalanceDue: number;
+  lastPurchaseDate: string | null;
+}
+
+export interface ProductPurchaseSummary {
+  key: string;
+  wcProductId: number | null;
+  productName: string;
+  sku: string;
+  totalQuantity: number;
+  totalSpend: number;
+  invoiceCount: number;
+  latestUnitPrice: number;
+  latestLandedCost: number;
+  previousLandedCost: number | null;
+  priceChangePct: number | null;
+  minLandedCost: number;
+  maxLandedCost: number;
+  avgLandedCost: number;
+  lastPurchaseDate: string;
+  lastSupplierName: string;
+}
+
+export interface ProcurementReportSummary {
+  totalPurchases: number;
+  totalPaid: number;
+  totalBalanceDue: number;
+  totalShippingCosts: number;
+  totalOtherCosts: number;
+  totalDiscounts: number;
+  invoiceCount: number;
+  draftCount: number;
+  confirmedCount: number;
+  paidCount: number;
+  cancelledCount: number;
+  unsettledInvoiceCount: number;
+  activeSupplierCount: number;
+}

@@ -8,7 +8,7 @@ export type AllowedProxyMethod = 'GET' | 'POST';
 
 export interface TarazProxyRouteMatch {
   allowed: true;
-  group: 'tasks' | 'orders' | 'order-ops' | 'finance';
+  group: 'tasks' | 'orders' | 'order-ops' | 'finance' | 'procurement';
   method: AllowedProxyMethod;
   subPath: string;
 }
@@ -39,6 +39,19 @@ const FINANCE_INCOME_ACTION_RE = new RegExp(`^/finance/misc-income/${POSITIVE_ID
 const FINANCE_INCOME_HISTORY_RE = new RegExp(`^/finance/misc-income/${POSITIVE_ID_RE}/history$`);
 const FINANCE_ITEM_COSTS_RE = /^\/finance\/item-costs$/;
 const FINANCE_ORDER_COSTS_RE = new RegExp(`^/finance/orders/${POSITIVE_ID_RE}/costs$`);
+
+const PROC_SUPPLIERS_RE = /^\/procurement\/suppliers$/;
+const PROC_SUPPLIER_ID_RE = new RegExp(`^/procurement/suppliers/${POSITIVE_ID_RE}$`);
+const PROC_SUPPLIER_HISTORY_RE = new RegExp(`^/procurement/suppliers/${POSITIVE_ID_RE}/history$`);
+const PROC_PURCHASES_RE = /^\/procurement\/purchases$/;
+const PROC_PURCHASE_ID_RE = new RegExp(`^/procurement/purchases/${POSITIVE_ID_RE}$`);
+const PROC_PURCHASE_STATUS_RE = new RegExp(`^/procurement/purchases/${POSITIVE_ID_RE}/status$`);
+const PROC_PURCHASE_HISTORY_RE = new RegExp(`^/procurement/purchases/${POSITIVE_ID_RE}/history$`);
+const PROC_PURCHASE_PAYMENTS_RE = new RegExp(`^/procurement/purchases/${POSITIVE_ID_RE}/payments$`);
+const PROC_PAYMENTS_RE = /^\/procurement\/payments$/;
+const PROC_PAYMENT_DELETE_RE = new RegExp(`^/procurement/payments/${POSITIVE_ID_RE}/delete$`);
+const PROC_COST_HISTORY_RE = /^\/procurement\/product-cost-history$/;
+const PROC_APPLY_COSTS_RE = /^\/procurement\/apply-costs-to-orders$/;
 
 const UNSAFE_PATH_RE = /(?:\.\.|\\|%|\s|\/\/|\?|#|\0)/;
 
@@ -122,6 +135,38 @@ export function matchTarazProxyRoute(rawMethod: string, rawSubPath: string): Tar
   ) {
     return method === 'POST'
       ? { allowed: true, group: 'finance', method: 'POST', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  // Strict Stage 4 procurement endpoints (exact route & method matching).
+  if (
+    PROC_SUPPLIER_HISTORY_RE.test(subPath) ||
+    PROC_PURCHASE_HISTORY_RE.test(subPath) ||
+    PROC_PAYMENTS_RE.test(subPath) ||
+    PROC_COST_HISTORY_RE.test(subPath)
+  ) {
+    return method === 'GET'
+      ? { allowed: true, group: 'procurement', method: 'GET', subPath }
+      : { allowed: false, reason: 'method_not_allowed' };
+  }
+
+  if (
+    PROC_SUPPLIERS_RE.test(subPath) ||
+    PROC_PURCHASES_RE.test(subPath) ||
+    PROC_PURCHASE_ID_RE.test(subPath)
+  ) {
+    return { allowed: true, group: 'procurement', method, subPath };
+  }
+
+  if (
+    PROC_SUPPLIER_ID_RE.test(subPath) ||
+    PROC_PURCHASE_STATUS_RE.test(subPath) ||
+    PROC_PURCHASE_PAYMENTS_RE.test(subPath) ||
+    PROC_PAYMENT_DELETE_RE.test(subPath) ||
+    PROC_APPLY_COSTS_RE.test(subPath)
+  ) {
+    return method === 'POST'
+      ? { allowed: true, group: 'procurement', method: 'POST', subPath }
       : { allowed: false, reason: 'method_not_allowed' };
   }
 

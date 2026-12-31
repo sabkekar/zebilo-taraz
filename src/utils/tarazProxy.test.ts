@@ -267,3 +267,43 @@ test('matchTarazProxyRoute allows exact Stage 3 /finance routes and methods only
   assert.equal(matchTarazProxyRoute('GET', '/finance/unknown').allowed, false);
 });
 
+test('matchTarazProxyRoute allows exact Stage 4 /procurement routes and methods only', () => {
+  assert.deepEqual(matchTarazProxyRoute('GET', '/procurement/suppliers'), {
+    allowed: true,
+    group: 'procurement',
+    method: 'GET',
+    subPath: '/procurement/suppliers',
+  });
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/suppliers').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/suppliers/5').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/suppliers/5').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/suppliers/5/history').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/suppliers/5/history').allowed, false);
+  assert.equal(matchTarazProxyRoute('DELETE', '/procurement/suppliers/5').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/purchases').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases/12').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/purchases/12').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/purchases/12/status').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases/12/status').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases/12/history').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/purchases/12/payments').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases/12/payments').allowed, false);
+  assert.equal(matchTarazProxyRoute('DELETE', '/procurement/purchases/12').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/payments').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/payments').allowed, false);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/payments/7/delete').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/payments/7/delete').allowed, false);
+
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/product-cost-history').allowed, true);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/product-cost-history').allowed, false);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/apply-costs-to-orders').allowed, true);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/apply-costs-to-orders').allowed, false);
+
+  // Unknown/unsafe paths must be rejected
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/unknown').allowed, false);
+  assert.equal(matchTarazProxyRoute('GET', '/procurement/purchases/0').allowed, false);
+  assert.equal(matchTarazProxyRoute('POST', '/procurement/../okala/report').allowed, false);
+});

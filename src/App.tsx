@@ -34,14 +34,21 @@ import type {
   OrderOpsHistoryEntry,
   OrderStatus,
   Product,
+  PurchaseInvoice,
+  PurchaseItemInput,
+  PurchaseStatus,
   StoreConnection,
   StorePagination,
+  Supplier,
+  SupplierPayment,
+  SupplierPaymentMethod,
   TaskItem,
   TaskPriority,
   TaskStaffMember,
 } from './types';
 import { DEMO_PRODUCTS, STORE_OWNER_AVATAR, generateDemoOrders } from './data/demoData';
 import { buildDemoFinanceDataset } from './data/demoFinance';
+import { buildDemoProcurementDataset } from './data/demoProcurement';
 import {
   buildCategoryBreakdown,
   buildCityBreakdown,
@@ -71,6 +78,7 @@ import {
 import { ReportsView } from './components/ReportsView';
 import { FinanceWorkspace } from './components/FinanceWorkspace';
 import { ProductsView } from './components/ProductsView';
+import { ProcurementWorkspace } from './components/ProcurementWorkspace';
 import { SettingsView } from './components/SettingsView';
 import {
   OrderDetailSheet,
@@ -91,13 +99,26 @@ import {
 } from './utils/orderOps';
 import { computeOrderProfit } from './utils/finance';
 import {
+  applyLatestPurchaseCostsToOrderCosts,
+  calculatePurchaseInvoiceTotals,
+  enrichSuppliersWithStats,
+  recalculatePurchasePaymentState,
+  syncPurchaseLinkedExpense,
+} from './utils/procurement';
+import {
+  applyPurchaseCostsToOrders,
   canUseTarazBackend,
+  changePurchaseStatus,
   createFinanceExpense,
   createFinanceMiscIncome,
   createOrderIssue,
+  createPurchase,
+  createSupplier,
+  createSupplierPayment,
   createTask,
   deleteFinanceExpense,
   deleteFinanceMiscIncome,
+  deleteSupplierPayment,
   fetchFinanceExpenseHistory,
   fetchFinanceExpenses,
   fetchFinanceItemCosts,
@@ -107,6 +128,11 @@ import {
   fetchOrderIssues,
   fetchOrderOpsBoard,
   fetchOrderOpsHistory,
+  fetchPurchaseHistory,
+  fetchPurchases,
+  fetchSupplierHistory,
+  fetchSupplierPayments,
+  fetchSuppliers,
   fetchTasksList,
   fetchTasksMeta,
   isTarazApiError,
@@ -118,6 +144,8 @@ import {
   updateFinanceMiscIncome,
   updateOrderIssue,
   updateOrderOps,
+  updatePurchase,
+  updateSupplier,
 } from './lib/tarazClient';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
@@ -296,6 +324,34 @@ export default function App() {
   const demoExpenseSeqRef = useRef<number>(900);
   const demoIncomeSeqRef = useRef<number>(900);
   const demoFinanceHistSeqRef = useRef<number>(9000);
+
+  // Stage 4: Procurement, Suppliers, Purchase Invoices & Supplier Payments state
+  const [productsViewMode, setProductsViewMode] = useState<'inventory' | 'procurement'>('inventory');
+  const initialDemoProcRef = useRef<ReturnType<typeof buildDemoProcurementDataset> | null>(null);
+  if (initialDemoProcRef.current === null) {
+    initialDemoProcRef.current = buildDemoProcurementDataset();
+  }
+  const [procSuppliers, setProcSuppliers] = useState<Supplier[]>(
+    () => initialDemoProcRef.current!.suppliers,
+  );
+  const [procPurchases, setProcPurchases] = useState<PurchaseInvoice[]>(
+    () => initialDemoProcRef.current!.purchases,
+  );
+  const [procPayments, setProcPayments] = useState<SupplierPayment[]>(
+    () => initialDemoProcRef.current!.payments,
+  );
+  const [procPurchaseHistory, setProcPurchaseHistory] = useState<
+    Record<number, FinanceHistoryEntry[]>
+  >(() => initialDemoProcRef.current!.historyByPurchase);
+  const [procSupplierHistory, setProcSupplierHistory] = useState<
+    Record<number, FinanceHistoryEntry[]>
+  >(() => initialDemoProcRef.current!.historyBySupplier);
+  const [procLoading, setProcLoading] = useState(false);
+  const [procSaving, setProcSaving] = useState(false);
+  const demoSupplierSeqRef = useRef<number>(50);
+  const demoPurchaseSeqRef = useRef<number>(1100);
+  const demoPaymentSeqRef = useRef<number>(3100);
+  const demoProcHistSeqRef = useRef<number>(15000);
 
   const isLiveOpsBackend = canUseTarazBackend(connection);
   const isFinanceOwner = connection.mode !== 'live' || connection.wpUser?.role !== 'manager';
@@ -668,6 +724,7 @@ export default function App() {
     setOpsBoardFilters(DEFAULT_ORDER_OPS_BOARD_FILTERS);
     initDemoOpsState(freshOrders);
     initDemoFinanceState(freshOrders);
+    initDemoProcurementState();
     notify('خروج امن انجام شد و نشست شما باطل گردید.', 'success');
   };
 
@@ -732,6 +789,7 @@ export default function App() {
     setOpsBoardFilters(DEFAULT_ORDER_OPS_BOARD_FILTERS);
     initDemoOpsState(freshOrders);
     initDemoFinanceState(freshOrders);
+    initDemoProcurementState();
     notify('داده‌های نمونه فروشگاه فعال شد.', 'success');
   };
 
@@ -1607,6 +1665,587 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, isLiveOpsBackend, connection.siteUrl]);
 
+  // --- Stage 4 Procurement Handlers ---
+  const initDemoProcurementState = () => {
+    const built = buildDemoProcurementDataset();
+    setProcSuppliers(built.suppliers);
+    setProcPurchases(built.purchases);
+    setProcPayments(built.payments);
+    setProcPurchaseHistory(built.historyByPurchase);
+    setProcSupplierHistory(built.historyBySupplier);
+  };
+
+  const loadLiveProcurementState = async (conn: StoreConnection) => {
+    setProcLoading(true);
+    try {
+      const [sups, purs, pays] = await Promise.all([
+        fetchSuppliers(conn),
+        fetchPurchases(conn),
+        fetchSupplierPayments(conn),
+      ]);
+      setProcSuppliers(sups);
+      setProcPurchases(purs);
+      setProcPayments(pays);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در دریافت اطلاعات خرید و تأمین کالا.', 'error');
+    } finally {
+      setProcLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isLiveOpsBackend) return;
+    if (activeTab === 'products' && productsViewMode === 'procurement') {
+      void loadLiveProcurementState(connection);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, productsViewMode, isLiveOpsBackend, connection.siteUrl]);
+
+  const handleSaveSupplier = async (payload: {
+    id?: number;
+    expectedVersion?: number;
+    name: string;
+    contactName: string;
+    phone: string;
+    address: string;
+    notes: string;
+    isActive: boolean;
+  }): Promise<boolean> => {
+    setProcSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        if (payload.id) {
+          const res = await updateSupplier(connection, payload.id, payload);
+          setProcSuppliers((prev) => prev.map((s) => (s.id === res.supplier.id ? res.supplier : s)));
+          notify('اطلاعات تأمین‌کننده به‌روزرسانی شد.', 'success');
+        } else {
+          const res = await createSupplier(connection, payload);
+          setProcSuppliers((prev) => [res.supplier, ...prev]);
+          notify('تأمین‌کننده جدید با موفقیت ثبت شد.', 'success');
+        }
+        return true;
+      }
+      const nowIso = new Date().toISOString();
+      if (payload.id) {
+        setProcSuppliers((prev) =>
+          enrichSuppliersWithStats(
+            prev.map((s) =>
+              s.id === payload.id
+                ? {
+                    ...s,
+                    name: payload.name,
+                    contactName: payload.contactName,
+                    phone: payload.phone,
+                    address: payload.address,
+                    notes: payload.notes,
+                    isActive: payload.isActive,
+                    version: s.version + 1,
+                    updatedAt: nowIso,
+                  }
+                : s,
+            ),
+            procPurchases,
+          ),
+        );
+        const hId = ++demoProcHistSeqRef.current;
+        setProcSupplierHistory((prev) => ({
+          ...prev,
+          [payload.id!]: [
+            {
+              id: hId,
+              eventType: 'procurement_supplier_updated',
+              severity: 'info',
+              actorId: currentUserId,
+              actorName: currentUserName,
+              entityType: 'supplier',
+              entityId: String(payload.id),
+              message: `اطلاعات تأمین‌کننده «${payload.name}» ویرایش شد.`,
+              context: null,
+              createdAt: nowIso,
+            },
+            ...(prev[payload.id!] ?? []),
+          ],
+        }));
+        notify('تأمین‌کننده ویرایش شد.', 'success');
+      } else {
+        const newId = ++demoSupplierSeqRef.current;
+        const created: Supplier = {
+          id: newId,
+          name: payload.name,
+          contactName: payload.contactName,
+          phone: payload.phone,
+          address: payload.address,
+          notes: payload.notes,
+          isActive: payload.isActive,
+          version: 1,
+          invoiceCount: 0,
+          totalPurchased: 0,
+          totalPaid: 0,
+          totalBalanceDue: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        setProcSuppliers((prev) => [created, ...prev]);
+        const hId = ++demoProcHistSeqRef.current;
+        setProcSupplierHistory((prev) => ({
+          ...prev,
+          [newId]: [
+            {
+              id: hId,
+              eventType: 'procurement_supplier_created',
+              severity: 'info',
+              actorId: currentUserId,
+              actorName: currentUserName,
+              entityType: 'supplier',
+              entityId: String(newId),
+              message: `تأمین‌کننده جدید «${payload.name}» ثبت شد.`,
+              context: null,
+              createdAt: nowIso,
+            },
+          ],
+        }));
+        notify('تأمین‌کننده جدید با موفقیت ثبت شد.', 'success');
+      }
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ذخیره تأمین‌کننده.', 'error');
+      return false;
+    } finally {
+      setProcSaving(false);
+    }
+  };
+
+  const handleLoadSupplierHistory = async (supplierId: number): Promise<FinanceHistoryEntry[]> => {
+    if (isLiveOpsBackend) {
+      try {
+        return await fetchSupplierHistory(connection, supplierId);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'خطا در دریافت تاریخچه تأمین‌کننده.', 'error');
+        return [];
+      }
+    }
+    return procSupplierHistory[supplierId] ?? [];
+  };
+
+  const handleSavePurchase = async (payload: {
+    id?: number;
+    expectedVersion?: number;
+    supplierId: number;
+    invoiceNumber: string;
+    purchaseDate: string;
+    status: 'draft' | 'confirmed' | 'paid';
+    discountTotal: number;
+    shippingCost: number;
+    otherCosts: number;
+    paidAmount: number;
+    paymentMethod: SupplierPaymentMethod;
+    paymentReference: string;
+    notes: string;
+    items: PurchaseItemInput[];
+  }): Promise<PurchaseInvoice | null> => {
+    setProcSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        let saved: PurchaseInvoice;
+        if (payload.id) {
+          const res = await updatePurchase(connection, payload.id, payload);
+          saved = res.purchase;
+          notify('فاکتور خرید با موفقیت اصلاح شد.', 'success');
+        } else {
+          const res = await createPurchase(connection, payload);
+          saved = res.purchase;
+          notify('فاکتور خرید جدید با موفقیت ثبت شد.', 'success');
+        }
+        await Promise.all([
+          loadLiveProcurementState(connection),
+          loadLiveFinanceState(connection, orders),
+        ]);
+        return saved;
+      }
+
+      const nowIso = new Date().toISOString();
+      const supName = procSuppliers.find((s) => s.id === payload.supplierId)?.name ?? '';
+
+      if (payload.id) {
+        const existing = procPurchases.find((p) => p.id === payload.id);
+        if (!existing) return null;
+        const calc = calculatePurchaseInvoiceTotals(
+          payload.items,
+          payload.discountTotal,
+          payload.shippingCost,
+          payload.otherCosts,
+          existing.id,
+        );
+        const draftInv: PurchaseInvoice = {
+          ...existing,
+          supplierId: payload.supplierId,
+          supplierName: supName || existing.supplierName,
+          invoiceNumber: payload.invoiceNumber,
+          purchaseDate: payload.purchaseDate,
+          subtotal: calc.subtotal,
+          discountTotal: calc.discountTotal,
+          shippingCost: calc.shippingCost,
+          otherCosts: calc.otherCosts,
+          grandTotal: calc.grandTotal,
+          notes: payload.notes,
+          items: calc.items,
+          version: existing.version + 1,
+          updatedAt: nowIso,
+        };
+        const reconciled = recalculatePurchasePaymentState(draftInv, procPayments);
+        const expSync = syncPurchaseLinkedExpense(
+          financeExpenses,
+          reconciled,
+          currentUserName,
+          currentUserId,
+          nowIso,
+        );
+        const finalInv: PurchaseInvoice = {
+          ...reconciled,
+          linkedExpenseId: expSync.linkedExpenseId,
+        };
+        setFinanceExpenses(expSync.expenses);
+        const nextPurchases = procPurchases.map((p) => (p.id === finalInv.id ? finalInv : p));
+        setProcPurchases(nextPurchases);
+        setProcSuppliers((prev) => enrichSuppliersWithStats(prev, nextPurchases));
+        const hId = ++demoProcHistSeqRef.current;
+        setProcPurchaseHistory((prev) => ({
+          ...prev,
+          [finalInv.id]: [
+            {
+              id: hId,
+              eventType: 'procurement_purchase_updated',
+              severity: 'info',
+              actorId: currentUserId,
+              actorName: currentUserName,
+              entityType: 'purchase',
+              entityId: String(finalInv.id),
+              message: `فاکتور خرید ${finalInv.invoiceNumber || `#${finalInv.id}`} اصلاح و بهای تمام‌شده اقلام بازمحاسبه شد.`,
+              context: { previousGrandTotal: existing.grandTotal, newGrandTotal: finalInv.grandTotal },
+              createdAt: nowIso,
+            },
+            ...(prev[finalInv.id] ?? []),
+          ],
+        }));
+        notify('فاکتور خرید اصلاح شد و محاسبات مالی به‌روزرسانی گردید.', 'success');
+        return finalInv;
+      }
+
+      const newId = ++demoPurchaseSeqRef.current;
+      const calc = calculatePurchaseInvoiceTotals(
+        payload.items,
+        payload.discountTotal,
+        payload.shippingCost,
+        payload.otherCosts,
+        newId,
+      );
+      let status: PurchaseStatus = payload.status;
+      const initialPaid = Math.min(
+        calc.grandTotal,
+        status === 'paid' ? calc.grandTotal : Math.max(0, payload.paidAmount),
+      );
+      const balanceDue = Math.max(0, calc.grandTotal - initialPaid);
+      if (status === 'confirmed' && calc.grandTotal > 0 && balanceDue <= 0.01) {
+        status = 'paid';
+      }
+
+      const newInv: PurchaseInvoice = {
+        id: newId,
+        supplierId: payload.supplierId,
+        supplierName: supName,
+        invoiceNumber: payload.invoiceNumber || `PO-${newId}`,
+        purchaseDate: payload.purchaseDate,
+        status,
+        subtotal: calc.subtotal,
+        discountTotal: calc.discountTotal,
+        shippingCost: calc.shippingCost,
+        otherCosts: calc.otherCosts,
+        grandTotal: calc.grandTotal,
+        paidAmount: status === 'draft' ? 0 : initialPaid,
+        balanceDue: status === 'draft' ? calc.grandTotal : balanceDue,
+        currency: connection.storeCurrencyCode,
+        notes: payload.notes,
+        linkedExpenseId: null,
+        deletedAt: null,
+        version: 1,
+        createdBy: currentUserId,
+        createdByName: currentUserName,
+        items: calc.items,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // Sync single linked `inventory_purchase` expense (isolated from operating expenses!)
+      const expSync = syncPurchaseLinkedExpense(
+        financeExpenses,
+        newInv,
+        currentUserName,
+        currentUserId,
+        nowIso,
+      );
+      const finalInv: PurchaseInvoice = { ...newInv, linkedExpenseId: expSync.linkedExpenseId };
+      setFinanceExpenses(expSync.expenses);
+
+      if (initialPaid > 0 && (status === 'confirmed' || status === 'paid')) {
+        const payId = ++demoPaymentSeqRef.current;
+        const payRow: SupplierPayment = {
+          id: payId,
+          purchaseId: newId,
+          supplierId: payload.supplierId,
+          supplierName: supName,
+          invoiceNumber: finalInv.invoiceNumber,
+          amount: initialPaid,
+          paymentDate: payload.purchaseDate,
+          paymentMethod: payload.paymentMethod,
+          referenceCode: payload.paymentReference,
+          notes: 'پرداخت اولیه هم‌زمان با ثبت فاکتور',
+          deletedAt: null,
+          version: 1,
+          createdBy: currentUserId,
+          createdByName: currentUserName,
+          createdAt: nowIso,
+        };
+        setProcPayments((prev) => [payRow, ...prev]);
+      }
+
+      const nextPurchases = [finalInv, ...procPurchases];
+      setProcPurchases(nextPurchases);
+      setProcSuppliers((prev) => enrichSuppliersWithStats(prev, nextPurchases));
+      const hId = ++demoProcHistSeqRef.current;
+      setProcPurchaseHistory((prev) => ({
+        ...prev,
+        [newId]: [
+          {
+            id: hId,
+            eventType: 'procurement_purchase_created',
+            severity: 'info',
+            actorId: currentUserId,
+            actorName: currentUserName,
+            entityType: 'purchase',
+            entityId: String(newId),
+            message: `فاکتور خرید ${finalInv.invoiceNumber} برای «${supName}» ثبت شد.`,
+            context: { grandTotal: finalInv.grandTotal, status: finalInv.status },
+            createdAt: nowIso,
+          },
+        ],
+      }));
+      notify('فاکتور خرید جدید ثبت شد.', 'success');
+      return finalInv;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت فاکتور خرید.', 'error');
+      return null;
+    } finally {
+      setProcSaving(false);
+    }
+  };
+
+  const handleChangePurchaseStatus = async (
+    purchase: PurchaseInvoice,
+    nextStatus: PurchaseStatus,
+  ): Promise<boolean> => {
+    setProcSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        await changePurchaseStatus(connection, purchase.id, nextStatus, purchase.version);
+        await Promise.all([
+          loadLiveProcurementState(connection),
+          loadLiveFinanceState(connection, orders),
+        ]);
+        notify('وضعیت فاکتور خرید تغییر کرد.', 'success');
+        return true;
+      }
+      if (nextStatus === 'cancelled' && !isFinanceOwner) {
+        notify('لغو فاکتور ثبت‌شده فقط برای مالک فروشگاه مجاز است.', 'error');
+        return false;
+      }
+      const nowIso = new Date().toISOString();
+      const updatedBase: PurchaseInvoice = {
+        ...purchase,
+        status: nextStatus,
+        version: purchase.version + 1,
+        updatedAt: nowIso,
+      };
+      const reconciled =
+        nextStatus !== 'cancelled'
+          ? recalculatePurchasePaymentState(updatedBase, procPayments)
+          : updatedBase;
+      const expSync = syncPurchaseLinkedExpense(
+        financeExpenses,
+        reconciled,
+        currentUserName,
+        currentUserId,
+        nowIso,
+      );
+      setFinanceExpenses(expSync.expenses);
+      const finalInv: PurchaseInvoice = { ...reconciled, linkedExpenseId: expSync.linkedExpenseId };
+      const nextPurchases = procPurchases.map((p) => (p.id === finalInv.id ? finalInv : p));
+      setProcPurchases(nextPurchases);
+      setProcSuppliers((prev) => enrichSuppliersWithStats(prev, nextPurchases));
+      const hId = ++demoProcHistSeqRef.current;
+      setProcPurchaseHistory((prev) => ({
+        ...prev,
+        [purchase.id]: [
+          {
+            id: hId,
+            eventType: 'procurement_purchase_status_changed',
+            severity: 'info',
+            actorId: currentUserId,
+            actorName: currentUserName,
+            entityType: 'purchase',
+            entityId: String(purchase.id),
+            message: `وضعیت فاکتور ${purchase.invoiceNumber || `#${purchase.id}`} تغییر کرد.`,
+            context: { from: purchase.status, to: nextStatus },
+            createdAt: nowIso,
+          },
+          ...(prev[purchase.id] ?? []),
+        ],
+      }));
+      notify('وضعیت فاکتور خرید به‌روزرسانی شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در تغییر وضعیت فاکتور.', 'error');
+      return false;
+    } finally {
+      setProcSaving(false);
+    }
+  };
+
+  const handleLoadPurchaseHistory = async (purchaseId: number): Promise<FinanceHistoryEntry[]> => {
+    if (isLiveOpsBackend) {
+      try {
+        return await fetchPurchaseHistory(connection, purchaseId);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'خطا در دریافت تاریخچه فاکتور.', 'error');
+        return [];
+      }
+    }
+    return procPurchaseHistory[purchaseId] ?? [];
+  };
+
+  const handleCreateSupplierPayment = async (
+    purchaseId: number,
+    payload: {
+      amount: number;
+      paymentDate: string;
+      paymentMethod: SupplierPaymentMethod;
+      referenceCode: string;
+      notes: string;
+    },
+  ): Promise<boolean> => {
+    setProcSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        await createSupplierPayment(connection, purchaseId, payload);
+        await loadLiveProcurementState(connection);
+        notify('پرداخت تأمین‌کننده ثبت شد (بدون ثبت هزینه عملیاتی مضاعف).', 'success');
+        return true;
+      }
+      const purchase = procPurchases.find((p) => p.id === purchaseId);
+      if (!purchase) return false;
+      const nowIso = new Date().toISOString();
+      const payId = ++demoPaymentSeqRef.current;
+      const newPayment: SupplierPayment = {
+        id: payId,
+        purchaseId,
+        supplierId: purchase.supplierId,
+        supplierName: purchase.supplierName,
+        invoiceNumber: purchase.invoiceNumber,
+        amount: payload.amount,
+        paymentDate: payload.paymentDate,
+        paymentMethod: payload.paymentMethod,
+        referenceCode: payload.referenceCode,
+        notes: payload.notes,
+        deletedAt: null,
+        version: 1,
+        createdBy: currentUserId,
+        createdByName: currentUserName,
+        createdAt: nowIso,
+      };
+      // IMPORTANT: NEVER write supplier payments into `financeExpenses`.
+      const nextPayments = [newPayment, ...procPayments];
+      setProcPayments(nextPayments);
+      const updatedPurchase = recalculatePurchasePaymentState(purchase, nextPayments);
+      const nextPurchases = procPurchases.map((p) =>
+        p.id === updatedPurchase.id ? updatedPurchase : p,
+      );
+      setProcPurchases(nextPurchases);
+      setProcSuppliers((prev) => enrichSuppliersWithStats(prev, nextPurchases));
+      notify('پرداخت ثبت و مانده بدهی فاکتور به‌روزرسانی شد.', 'success');
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در ثبت پرداخت.', 'error');
+      return false;
+    } finally {
+      setProcSaving(false);
+    }
+  };
+
+  const handleDeleteSupplierPayment = async (payment: SupplierPayment): Promise<void> => {
+    setProcSaving(true);
+    try {
+      if (isLiveOpsBackend) {
+        await deleteSupplierPayment(connection, payment.id);
+        await loadLiveProcurementState(connection);
+        notify('پرداخت حذف نرم شد و مانده فاکتور بازمحاسبه گردید.', 'success');
+        return;
+      }
+      if (!isFinanceOwner) {
+        notify('حذف پرداخت فقط برای مالک فروشگاه مجاز است.', 'error');
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const nextPayments = procPayments.map((p) =>
+        p.id === payment.id ? { ...p, deletedAt: nowIso, version: p.version + 1 } : p,
+      );
+      setProcPayments(nextPayments);
+      const nextPurchases = procPurchases.map((inv) =>
+        inv.id === payment.purchaseId ? recalculatePurchasePaymentState(inv, nextPayments) : inv,
+      );
+      setProcPurchases(nextPurchases);
+      setProcSuppliers((prev) => enrichSuppliersWithStats(prev, nextPurchases));
+      notify('پرداخت حذف و مانده بدهی فاکتور اصلاح شد.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در حذف پرداخت.', 'error');
+    } finally {
+      setProcSaving(false);
+    }
+  };
+
+  const handleApplyPurchaseCostsToOrders = async (): Promise<number> => {
+    try {
+      if (isLiveOpsBackend) {
+        const res = await applyPurchaseCostsToOrders(connection);
+        await loadLiveFinanceState(connection, orders);
+        notify(
+          res.updatedCount > 0
+            ? `آخرین بهای تمام‌شده روی ${formatNumber(res.updatedCount)} قلم فاقد قیمت خرید اعمال شد.`
+            : 'قلم سفارش فاقد قیمت خرید یافت نشد.',
+          'success',
+        );
+        return res.updatedCount;
+      }
+      const res = applyLatestPurchaseCostsToOrderCosts(
+        orders,
+        financeItemCosts,
+        procPurchases,
+        connection.storeCurrencyCode,
+      );
+      if (res.updatedCount > 0) {
+        setFinanceItemCosts(res.nextCosts);
+        notify(
+          `آخرین بهای تمام‌شده خرید روی ${formatNumber(res.updatedCount)} قلم سفارش ناقص اعمال شد (قیمت‌های دستی دست‌نخورده ماندند).`,
+          'success',
+        );
+      } else {
+        notify('قلم جدیدی برای تکمیل بهای خرید یافت نشد.', 'success');
+      }
+      return res.updatedCount;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'خطا در اعمال بهای تمام‌شده روی سفارش‌ها.', 'error');
+      return 0;
+    }
+  };
+
   const handleSaveFinanceExpense = async (payload: {
     id?: number;
     expectedVersion?: number;
@@ -2219,16 +2858,77 @@ export default function App() {
           )}
 
           {activeTab === 'products' && (
-            <ProductsView
-              products={products}
-              currency={currency}
-              baseCurrency={connection.storeCurrencyCode}
-              pagination={pagination?.products ?? null}
-              loadingMore={loadingMoreProducts}
-              onLoadMore={handleLoadMoreProducts}
-              savingId={savingProductId}
-              onUpdateProduct={handleUpdateProduct}
-            />
+            <div className="space-y-5">
+              {/* Top Mode Switcher (keeps mobile bottom nav strictly at 6 tabs) */}
+              <div
+                className="inline-flex p-1 rounded-2xl bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80"
+                role="tablist"
+                aria-label="حالت بخش محصولات و خرید"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={productsViewMode === 'inventory'}
+                  onClick={() => setProductsViewMode('inventory')}
+                  className={`h-9 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    productsViewMode === 'inventory'
+                      ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  موجودی و محصولات
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={productsViewMode === 'procurement'}
+                  onClick={() => setProductsViewMode('procurement')}
+                  className={`h-9 px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    productsViewMode === 'procurement'
+                      ? 'bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  خرید و تأمین کالا
+                </button>
+              </div>
+
+              {productsViewMode === 'inventory' ? (
+                <ProductsView
+                  products={products}
+                  currency={currency}
+                  baseCurrency={connection.storeCurrencyCode}
+                  pagination={pagination?.products ?? null}
+                  loadingMore={loadingMoreProducts}
+                  onLoadMore={handleLoadMoreProducts}
+                  savingId={savingProductId}
+                  onUpdateProduct={handleUpdateProduct}
+                />
+              ) : (
+                <ProcurementWorkspace
+                  suppliers={procSuppliers}
+                  purchases={procPurchases}
+                  payments={procPayments}
+                  products={products}
+                  orders={orders}
+                  orderItemCosts={financeItemCosts}
+                  currency={currency}
+                  baseCurrency={connection.storeCurrencyCode}
+                  isOwner={isFinanceOwner}
+                  loading={procLoading}
+                  saving={procSaving}
+                  onSaveSupplier={handleSaveSupplier}
+                  onLoadSupplierHistory={handleLoadSupplierHistory}
+                  onSavePurchase={handleSavePurchase}
+                  onChangePurchaseStatus={handleChangePurchaseStatus}
+                  onLoadPurchaseHistory={handleLoadPurchaseHistory}
+                  onCreatePayment={handleCreateSupplierPayment}
+                  onDeletePayment={handleDeleteSupplierPayment}
+                  onApplyCostsToOrders={handleApplyPurchaseCostsToOrders}
+                  onNotify={notify}
+                />
+              )}
+            </div>
           )}
 
           {activeTab === 'settings' && (
